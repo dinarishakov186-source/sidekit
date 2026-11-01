@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-10-12.132-ipatool-2.7.0"
+SERVER_VERSION = "2026-11-01.133-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -2592,6 +2592,7 @@ def _run_restore_job(tool: str, bundle_id: str, item_id: int, name: str,
     except Exception as e:
         with _download_lock:
             _download_state.update({"running": False, "status": "error", "error": str(e)})
+        remember_error("установка удалённого (скачивание)", str(e))
         _set_restore(running=False, stage="error", error=f"Не удалось скачать: {e}")
         return
 
@@ -2616,6 +2617,7 @@ def _run_restore_job(tool: str, bundle_id: str, item_id: int, name: str,
                 "У этого Apple ID нет лицензии на приложение — оно ни разу не "
                 "скачивалось под этим аккаунтом, поэтому Apple его не отдаёт."
             )
+        remember_error("установка удалённого (скачивание)", message or raw)
         _set_restore(running=False, stage="error", error=message)
         out_path.unlink(missing_ok=True)
         return
@@ -2661,6 +2663,7 @@ def _run_restore_job(tool: str, bundle_id: str, item_id: int, name: str,
                 "и под сам файл, и под распакованное приложение. Освободи "
                 "несколько гигабайт и попробуй снова."
             )
+        remember_error("установка удалённого (на iPhone)", error)
         _set_restore(running=False, stage="error",
                      error=error + f"\n\nСкачанный файл сохранён: {out_path}")
 
@@ -2802,15 +2805,43 @@ def _stream_ipatool_download(cmd: list) -> tuple[int, str]:
     global _download_proc, _download_cancelled
     chunks: list = []
     _download_cancelled = False
+    # stdin=DEVNULL: выгрузка ничего не должна спрашивать, но под pythonw на
+    # Windows (окно без консоли) любой случайный запрос ipatool к вводу завис
+    # бы навсегда на чтении stdin. Пустой ввод сразу отдаёт «конец файла», и
+    # вместо вечного зависания получаем нормальное завершение.
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, **NO_CONSOLE)
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, bufsize=1, **NO_CONSOLE)
     _download_proc = proc
+    # Сторож зависаний: если за STALL_LIMIT секунд не пришло НИ одного байта
+    # (именно полная тишина, а не медленная закачка) — убиваем ipatool, чтобы
+    # «висит на загрузке» превратилось в понятную ошибку в отчёте, а не в
+    # бесконечное ожидание. Медленную, но идущую закачку не трогаем: таймер
+    # сбрасывается на каждом прочитанном куске, так что «моросит» переживёт.
+    STALL_LIMIT = 240
+    last_byte = [time.monotonic()]
+    stalled = [False]
+    stop_watch = threading.Event()
+
+    def _watchdog():
+        while not stop_watch.wait(10):
+            if time.monotonic() - last_byte[0] > STALL_LIMIT and proc.poll() is None:
+                stalled[0] = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return
+
+    watcher = threading.Thread(target=_watchdog, daemon=True)
+    watcher.start()
     try:
         buf = ""
         while True:
             piece = proc.stdout.read(256)
             if not piece:
                 break
+            last_byte[0] = time.monotonic()
             chunks.append(piece)
             buf += piece
             parts = re.split(r"[\r\n]", buf)
@@ -2818,8 +2849,16 @@ def _stream_ipatool_download(cmd: list) -> tuple[int, str]:
             for part in parts[:-1]:
                 _apply_progress_line(part)
             _apply_progress_line(buf)
-        return proc.wait(timeout=30), "".join(chunks)
+        rc = proc.wait(timeout=30)
+        if stalled[0]:
+            chunks.append(
+                f"\nВыгрузка зависла: за {STALL_LIMIT} сек не пришло ни одного байта — "
+                "ipatool застрял. Похоже, потерян вход в Apple ID или оборвалась сеть; "
+                "войди в Apple ID заново и попробуй ещё раз."
+            )
+        return rc, "".join(chunks)
     finally:
+        stop_watch.set()
         _download_proc = None
 
 
@@ -2854,6 +2893,7 @@ def _run_download_job(tool: str, bundle_id: str, purchase: bool, out_path: Path,
     try:
         rc, raw = _stream_ipatool_download([tool, "download", "-b", bundle_id] + common)
     except Exception as e:
+        remember_error("выгрузка .ipa", str(e))
         with _download_lock:
             _download_state.update({"running": False, "status": "error", "error": str(e)})
         return
@@ -2940,6 +2980,12 @@ def _run_download_job(tool: str, bundle_id: str, purchase: bool, out_path: Path,
                 "\n\nПохоже, это приложение недоступно в App Store для аккаунта "
                 "или региона, с которого выполнен вход."
             )
+
+    # Пишем провал выгрузки в отчёт: раньше ошибку видело только окно (баннер),
+    # а в «ПОСЛЕДНИЕ НЕУДАЧИ» ничего не попадало — и отчёты приходили пустыми,
+    # ошибку выгрузки по ним было не разобрать.
+    if not ok:
+        remember_error("выгрузка .ipa", error_text or raw)
 
     final_path = str(out_path)
     # Выгрузка «на Рабочий стол»: файл скачан в доступную папку, теперь кладём

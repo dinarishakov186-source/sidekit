@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-11-01.133-ipatool-2.7.0"
+SERVER_VERSION = "2026-11-03.135-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1483,6 +1483,14 @@ APPLE_ERROR_HINTS = (
     ("no such host", "Нет связи с Apple — интернет пропал на секунду. Попробуй ещё раз."),
     ("dial tcp", "Не получилось достучаться до Apple — проверь интернет и попробуй ещё раз."),
     ("timeout", "Apple не ответила вовремя. Попробуй ещё раз."),
+    ("deadline exceeded", "Apple отвечала слишком медленно (сеть до Apple подвисла). "
+                          "Попробуй ещё раз — обычно со второго раза проходит."),
+    ("temporarily unavailable", "Apple сейчас не отдаёт это приложение: «временно недоступно». "
+        "Так бывает с приложениями, которые убрали из App Store в нашем регионе — Apple не "
+        "даёт их получить заново. SideKit пробует обойти это, скачивая без «покупки»; если и "
+        "так не вышло — помочь может только файл .ipa."),
+    ("failed to purchase", "Apple не дала получить это приложение (шаг «покупки» не прошёл). "
+        "Обычно его убрали из App Store, и новым аккаунтам его уже не выдают."),
     ("app not found", "Этого приложения больше нет в каталоге App Store — Apple его не отдаёт."),
     ("license", "Apple не выдаёт это приложение: его убрали из каталога, а этот "
                 "Apple ID его раньше не скачивал. Поможет только файл .ipa."),
@@ -1514,12 +1522,28 @@ def _extract_error_text(raw: str) -> str:
     WITHOUT --non-interactive (to get a real progress percentage), so
     stdout also contains progress-bar redraw noise (carriage returns,
     block-drawing characters) that can bury the actual error message."""
-    for line in reversed(raw.splitlines()):
+    # ipatool часто печатает свою JSON-ошибку ВПРИТЫК к прогресс-бару, одной
+    # строкой: `downloading 0% |...| {"level":"error","error":"..."}`. Сначала
+    # выдёргиваем {...} с полем error из всего текста и читаем его — иначе
+    # фильтр ниже выбросил бы эту строку (в ней есть % и |) и потерял ошибку,
+    # оставив бесполезное «неизвестная ошибка». Берём ПОСЛЕДНюю такую (она
+    # относится к последней попытке).
+    err_json = ""
+    for m in re.finditer(r'\{[^{}]*"error"\s*:\s*"[^"{}]*"[^{}]*\}', raw or ""):
+        try:
+            e = json.loads(m.group(0)).get("error")
+            if e:
+                err_json = str(e)
+        except Exception:
+            pass
+    if err_json:
+        return err_json
+    for line in reversed((raw or "").splitlines()):
         line = line.strip()
         if line.lower().startswith("error:") or line.lower().startswith("error "):
             return line
     cleaned = [
-        l.strip() for l in re.split(r"[\r\n]", raw)
+        l.strip() for l in re.split(r"[\r\n]", raw or "")
         if l.strip() and "%" not in l and "|" not in l and "█" not in l
     ]
     text = "\n".join(cleaned).strip()
@@ -2604,6 +2628,24 @@ def _run_restore_job(tool: str, bundle_id: str, item_id: int, name: str,
         return
 
     ok = _download_succeeded(rc, raw, out_path)
+
+    # Покупка не прошла («временно недоступно» / «failed to purchase») — часто
+    # это уже купленное приложение, которое Apple не даёт «купить» заново.
+    # Пробуем отдать его без --purchase (то же, что в выгрузке .ipa).
+    if (not ok and not _download_cancelled
+            and re.search(r"temporarily unavailable|failed to purchase", raw, re.I)):
+        with _download_lock:
+            _download_state.update({"percent": 0, "downloaded": None, "total": None})
+        try:
+            rc, np_raw = _stream_ipatool_download(
+                [tool, "download", "-i", str(item_id), "-o", str(out_path),
+                 "--format", "json"] + ipatool_keychain_args()
+            )
+            raw = raw + "\n[без покупки]\n" + np_raw
+            ok = _download_succeeded(rc, np_raw, out_path)
+        except Exception as e:
+            raw = raw + f"\nповтор без покупки не удался: {e}"
+
     with _download_lock:
         _download_state.update({
             "running": False, "status": "done" if ok else "error",
@@ -2910,6 +2952,7 @@ def _run_download_job(tool: str, bundle_id: str, purchase: bool, out_path: Path,
         return
 
     ok = _download_succeeded(rc, raw, out_path)
+    item_id = None
 
     # "app not found" means the App Store catalogue has no entry for this
     # bundle id - which is what happens to apps that were pulled from the
@@ -2945,6 +2988,26 @@ def _run_download_job(tool: str, bundle_id: str, purchase: bool, out_path: Path,
                 "\nЭтого приложения нет в каталоге App Store, его App Store ID "
                 "не нашёлся ни на подключённом iPhone, ни в памяти SideKit."
             )
+
+    # Покупка не прошла («временно недоступно» / «failed to purchase»): часто
+    # это приложение, которое аккаунт УЖЕ получил, но Apple не даёт «купить» его
+    # заново (убрали из магазина в регионе). Для таких скачивание БЕЗ --purchase
+    # (просто отдать уже купленное) нередко проходит. Пробуем, если покупали.
+    if (not ok and purchase
+            and re.search(r"temporarily unavailable|failed to purchase", raw, re.I)):
+        nopurch = [c for c in common if c != "--purchase"]
+        retry_cmd = ([tool, "download", "-i", str(item_id)] if item_id
+                     else [tool, "download", "-b", bundle_id]) + nopurch
+        with _download_lock:
+            _download_state.update({"percent": 0, "downloaded": None, "total": None})
+        try:
+            rc, np_raw = _stream_ipatool_download(retry_cmd)
+            raw = raw + "\n[без покупки]\n" + np_raw
+            ok = _download_succeeded(rc, np_raw, out_path)
+            if ok and item_id:
+                _remember_item_id(bundle_id, item_id)
+        except Exception as e:
+            raw = raw + f"\nповтор без покупки не удался: {e}"
 
     error_text = None
     if not ok:
@@ -4096,6 +4159,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(login_progress())
             else:
                 self._send_json({"error": "not found"}, status=404)
+        except ConnectionError:
+            # Окно закрыли или перезагрузили, пока сервер дописывал ответ (частый
+            # случай на /api/devices при сканировании). Это обрыв со стороны
+            # клиента, а не сбой — не пишем в отчёт и не шлём 500 в мёртвый сокет.
+            pass
         except Exception as e:
             # Такая ошибка обязана попадать в отчёт: иначе «ошибка 500» так и
             # остаётся загадкой, а причина есть прямо здесь.
@@ -4134,6 +4202,8 @@ class Handler(BaseHTTPRequestHandler):
                                                  dest, want_desktop))
             elif path == "/api/apply-update":
                 self._send_json(apply_update_now())
+            elif path == "/api/update-now":
+                self._send_json(update_now())
             elif path == "/api/report":
                 self._send_json(start_report())
             elif path == "/api/sync-db":
@@ -4197,6 +4267,11 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             else:
                 self._send_json({"error": "not found"}, status=404)
+        except ConnectionError:
+            # Окно закрыли или перезагрузили, пока сервер дописывал ответ (частый
+            # случай на /api/devices при сканировании). Это обрыв со стороны
+            # клиента, а не сбой — не пишем в отчёт и не шлём 500 в мёртвый сокет.
+            pass
         except Exception as e:
             # Такая ошибка обязана попадать в отчёт: иначе «ошибка 500» так и
             # остаётся загадкой, а причина есть прямо здесь.
@@ -4711,6 +4786,38 @@ def apply_update_now() -> dict:
 
     threading.Thread(target=restart, daemon=True).start()
     return {"ok": True, "version": _version_of(candidate), "port": _server_port}
+
+
+def update_now() -> dict:
+    """Ручное обновление по кнопке «Обновить приложение». Делает то же, что
+    фоновый цикл, но прямо сейчас: тянет свежую версию с сервера обновлений и,
+    если она новее, перезапускается на неё. Главное отличие от авто-проверки —
+    понятный ответ окну на КАЖДЫЙ исход (поставили / уже свежая / не вышло и
+    почему), чтобы человек не гадал."""
+    try:
+        check_for_updates()             # скачает и проверит, если на сервере новее
+    except Exception as e:
+        remember_error("обновление (вручную)", str(e)[:200])
+    candidate = UPDATE_DIR / "server.py"
+    if candidate.exists() and _version_of(candidate) > SERVER_VERSION:
+        res = apply_update_now()        # перезапуск на скачанную версию
+        if res.get("ok"):
+            res["message"] = ("Ставлю версию " + str(res.get("version"))
+                              + " — окно перезагрузится само.")
+        return res
+    # Ставить нечего: либо уже свежая, либо скачать/проверить не удалось.
+    try:
+        info = json.loads(_fetch(update_base_url() + "version.json").decode("utf-8"))
+        latest = str(info.get("version", ""))
+    except Exception as e:
+        return {"ok": False, "error": "Не удалось связаться с сервером обновлений — "
+                "проверь интернет и попробуй ещё раз.\n" + str(e)[:150]}
+    if latest and latest > SERVER_VERSION:
+        return {"ok": False, "error": "На сервере есть версия " + latest + ", но её "
+                "не удалось установить — файл не прошёл проверку целостности. "
+                "Нажми «Сообщить об ошибке» и пришли отчёт."}
+    return {"ok": True, "updated": False,
+            "message": "У тебя уже самая свежая версия (" + SERVER_VERSION + ")."}
 
 
 # Папка для того, что программа доносит себе сама. Внутрь /Applications без

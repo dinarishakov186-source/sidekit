@@ -377,6 +377,7 @@
     <button class="sidebar-btn report-btn" id="diagnoseBtn" style="display:none"
             onclick="runDiagnose(this)">🔌 Почему телефон не виден</button>
     <button class="sidebar-btn report-btn" onclick="sendReport(this)">🧾 Сообщить об ошибке</button>
+    <button class="sidebar-btn report-btn" id="updateAppBtn" onclick="updateApp(this)">⬆️ Обновить приложение</button>
     <div class="version-line" id="versionLine"></div>
   </div>
 
@@ -790,6 +791,38 @@ async function applyUpdate(btn) {
     location.reload();
   } catch (e) {
     // Связь рвётся ровно в момент перезапуска - это нормально.
+    setTimeout(() => location.reload(), 3000);
+  }
+}
+
+async function updateApp(btn) {
+  // Ручная кнопка: сама проверяет сервер и ставит свежую версию. Работает даже
+  // если авто-проверка почему-то не сработала или модалку закрыли «Позже».
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Проверяю…";
+  try {
+    const res = await api("POST", "/api/update-now", {});
+    if (res.ok && res.version) {
+      // Движок перезапускается на новую версию — ждём его на том же порту.
+      btn.textContent = "Обновляю…";
+      for (let i = 0; i < 40; i++) {
+        await new Promise(r => setTimeout(r, 700));
+        try {
+          const st = await api("GET", "/api/status");
+          if (st.version === res.version) { location.reload(); return; }
+        } catch (e) { /* поднимается */ }
+      }
+      location.reload();
+      return;
+    }
+    // Перезапуска нет: либо уже свежая, либо не удалось — показываем причину.
+    btn.disabled = false;
+    btn.textContent = old;
+    showMsg(document.getElementById("mainMsg"),
+            res.message || res.error || "Готово", res.ok ? "ok" : "err");
+  } catch (e) {
+    // Связь рвётся ровно в момент перезапуска — это нормально.
     setTimeout(() => location.reload(), 3000);
   }
 }

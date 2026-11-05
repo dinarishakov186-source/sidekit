@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-11-03.135-ipatool-2.7.0"
+SERVER_VERSION = "2026-11-05.139-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1915,7 +1915,7 @@ _load_access_cache()
 # (статус, диагностика, выход) остаётся доступным, чтобы приложение могло
 # показать, что доступ закрыт, и его можно было проверить.
 _GUARDED_PATHS = {"/api/download", "/api/install", "/api/relay-install",
-                  "/api/relay-send", "/api/restore", "/api/sign"}
+                  "/api/relay-send", "/api/restore", "/api/sign", "/api/share-start"}
 
 
 def relay_send(ipa_path: str, name: str, bundle: str, target: str = "all") -> dict:
@@ -2855,20 +2855,30 @@ def _stream_ipatool_download(cmd: list) -> tuple[int, str]:
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, bufsize=1, **NO_CONSOLE)
     _download_proc = proc
-    # Сторож зависаний: если за STALL_LIMIT секунд не пришло НИ одного байта
-    # (именно полная тишина, а не медленная закачка) — убиваем ipatool, чтобы
-    # «висит на загрузке» превратилось в понятную ошибку в отчёте, а не в
-    # бесконечное ожидание. Медленную, но идущую закачку не трогаем: таймер
-    # сбрасывается на каждом прочитанном куске, так что «моросит» переживёт.
-    STALL_LIMIT = 240
-    last_byte = [time.monotonic()]
-    stalled = [False]
+    # Сторож зависаний следит за РЕАЛЬНЫМ прогрессом закачки (процентом), а не за
+    # выводом: ipatool постоянно перерисовывает строку «downloading 0%», это
+    # байты в stdout — если мерить по ним, «висит на 0%» выглядело бы как живая
+    # закачка и сторож не срабатывал бы никогда (так и было до .136). Два порога:
+    #   FIRST_BYTE_LIMIT — закачка так и не началась (0%): Apple/сеть не отдаёт
+    #     файл (вход и каталог при этом работают). Частый случай — сеть режет CDN.
+    #   STALL_LIMIT — качал, но застрял на месте. Медленную-но-идущую («моросит»)
+    #     не трогаем: порог сбрасывается на каждом росте процента.
+    FIRST_BYTE_LIMIT = 90
+    STALL_LIMIT = 180
+    progress = [0]                       # максимальный виденный процент
+    started = [False]                    # пошли ли реальные байты (percent > 0)
+    last_advance = [time.monotonic()]
+    stalled = [""]                       # "nostart" | "mid"
     stop_watch = threading.Event()
 
     def _watchdog():
-        while not stop_watch.wait(10):
-            if time.monotonic() - last_byte[0] > STALL_LIMIT and proc.poll() is None:
-                stalled[0] = True
+        while not stop_watch.wait(5):
+            if proc.poll() is not None:
+                return
+            idle = time.monotonic() - last_advance[0]
+            limit = STALL_LIMIT if started[0] else FIRST_BYTE_LIMIT
+            if idle > limit:
+                stalled[0] = "mid" if started[0] else "nostart"
                 try:
                     proc.kill()
                 except Exception:
@@ -2883,7 +2893,6 @@ def _stream_ipatool_download(cmd: list) -> tuple[int, str]:
             piece = proc.stdout.read(256)
             if not piece:
                 break
-            last_byte[0] = time.monotonic()
             chunks.append(piece)
             buf += piece
             parts = re.split(r"[\r\n]", buf)
@@ -2891,12 +2900,25 @@ def _stream_ipatool_download(cmd: list) -> tuple[int, str]:
             for part in parts[:-1]:
                 _apply_progress_line(part)
             _apply_progress_line(buf)
+            # Прогресс вырос — значит байты реально идут, сбрасываем таймер.
+            with _download_lock:
+                pct = _download_state.get("percent") or 0
+            if pct > progress[0]:
+                progress[0] = pct
+                started[0] = True
+                last_advance[0] = time.monotonic()
         rc = proc.wait(timeout=30)
-        if stalled[0]:
+        if stalled[0] == "nostart":
             chunks.append(
-                f"\nВыгрузка зависла: за {STALL_LIMIT} сек не пришло ни одного байта — "
-                "ipatool застрял. Похоже, потерян вход в Apple ID или оборвалась сеть; "
-                "войди в Apple ID заново и попробуй ещё раз."
+                f"\nСкачивание не началось за {FIRST_BYTE_LIMIT} сек: вход в Apple ID и "
+                "каталог работают, но сам файл приложения не идёт — обычно это сеть "
+                "(Wi-Fi/провайдер) режет загрузку с серверов Apple. Попробуй другую "
+                "сеть — раздай интернет с телефона (4G/5G) — или повтори позже."
+            )
+        elif stalled[0] == "mid":
+            chunks.append(
+                f"\nСкачивание застряло на {progress[0]}%: Apple перестала отдавать файл. "
+                "Попробуй ещё раз или смени сеть (раздай интернет с телефона)."
             )
         return rc, "".join(chunks)
     finally:
@@ -3982,6 +4004,442 @@ def sign_ipa(ipa_path: str, cert_path: str, cert_password: str, profile_path: st
 # HTTP server
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Раздача по ссылке (05.11.2026, проверено на телефоне жены). Оригинальный .ipa
+# из App Store ставится на айфон по ссылке itms-services без компа и без
+# переподписи. При запуске вылетает, пока в App Store не войти под аккаунтом,
+# которым .ipa выгружали; после входа работает и после выхода тоже.
+#
+# Файлы отдаёт ОТДЕЛЬНЫЙ маленький сервер на 127.0.0.1:SHARE_PORT: только
+# выбранные .ipa и только по секретному токену в адресе — API самого SideKit
+# наружу не выходит. До айфона друга их доводит ssh-туннель на VPS, где Caddy
+# с настоящим HTTPS (без него iOS не ставит) пропускает /mac/* в туннель.
+# Работает только на машине с ssh-доступом к VPS (Мак Динара), у остальных
+# кнопки просто нет. Раздача живёт, пока её не выключили или открыт SideKit.
+# ---------------------------------------------------------------------------
+SHARE_PORT = 8790
+SHARE_HOST = "195-19-7-162.sslip.io"
+SHARE_SERVER_IP = "195.19.7.162"
+# Мак Динара ходит на сервер своим ssh-доступом (алиас vps) и держит порт 18790
+# (адрес /mac/). Все остальные машины — винды семьи и т.п. — ходят ключом
+# share_key от пользователя ipashare: ключ на сервере ограничен так, что умеет
+# ТОЛЬКО открыть туннель на свой слот 18791-18799 (адрес /pНОМЕР/). Ни команд,
+# ни доступа к роботам и другим службам сервера — проверено 05.11.2026.
+SHARE_ROOT_SSH = "vps"
+SHARE_ROOT_PORT = 18790
+SHARE_SLOTS = range(18791, 18800)
+SHARE_KEY = LOCK_DIR / "share_key"
+SHARE_KNOWN_HOSTS = LOCK_DIR / "share_known_hosts"
+SHARE_FOLDERS_FILE = LOCK_DIR / "share_folders.json"
+SHARE_ROOT = Path.home() / "SideKit Раздача"
+_share = {"token": None, "items": [], "folder": "", "started": 0, "prefix": ""}
+_share_lock = threading.Lock()
+_share_server = None
+_share_tunnel = None
+_share_mode = None                       # None (не проверено) | "" (нет) | "root" | "key"
+_ipa_meta_cache: dict = {}
+
+
+def _ssh_exe() -> str | None:
+    exe = shutil.which("ssh")
+    if not exe and IS_WINDOWS:
+        p = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+        exe = str(p) if p.exists() else None
+    return exe
+
+
+def _share_ssh_base() -> list:
+    """Начало ssh-команды для туннеля в текущем режиме."""
+    if _share_mode == "key":
+        return [_ssh_exe(), "-i", str(SHARE_KEY), "-o", "IdentitiesOnly=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "UserKnownHostsFile=" + str(SHARE_KNOWN_HOSTS),
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "ipashare@" + SHARE_SERVER_IP]
+    return [_ssh_exe() or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SHARE_ROOT_SSH]
+
+
+def _check_share_access() -> None:
+    global _share_mode
+    mode = ""
+    if _ssh_exe():
+        if SHARE_KEY.exists():
+            mode = "key"                 # проверится по-настоящему при включении
+        elif IS_MAC:
+            try:
+                r = subprocess.run([_ssh_exe(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                    SHARE_ROOT_SSH, "true"],
+                                   capture_output=True, timeout=20, **NO_CONSOLE)
+                mode = "root" if r.returncode == 0 else ""
+            except Exception:
+                mode = ""
+    _share_mode = mode
+
+
+def share_available() -> bool:
+    """Может ли эта машина раздавать. Проверка (до 20 с) идёт в фоне один раз,
+    чтобы не тормозить /api/status; пока идёт — кнопки нет."""
+    global _share_mode
+    if _share_mode is None:
+        _share_mode = ""
+        threading.Thread(target=_check_share_access, daemon=True).start()
+    return bool(_share_mode)
+
+
+def _desktop_dir() -> Path:
+    """Настоящий Рабочий стол (на винде он бывает в OneDrive)."""
+    if IS_WINDOWS:
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and buf.value:
+                return Path(buf.value)
+        except Exception:
+            pass
+    return Path.home() / "Desktop"
+
+
+def share_folders() -> list:
+    """Папки с выгруженными .ipa, чья — по имени папки («Радмир Приложения»):
+    - каждая подпапка ~/SideKit Раздача;
+    - на Рабочем столе — любая папка с .ipa на первом или втором уровне
+      (на винде BestBrand они лежат в «Рабочий стол\\iPA-файлы\\<Имя> Приложения»).
+      Новая такая папка появляется в раздаче сама.
+    На Маке Рабочий стол движку закрыт (macOS проверяет системный Python, а не
+    SideKit), поэтому там папки лежат в ~/SideKit Раздача, а на столе — ярлыки.
+    Список можно переопределить файлом share_folders.json."""
+    def subdirs(base):
+        try:
+            return [base / n for n in os.listdir(base)
+                    if not n.startswith(".") and (base / n).is_dir()]
+        except Exception:
+            return []
+
+    def has_ipa(d):
+        try:
+            return any(x.lower().endswith(".ipa") for x in os.listdir(d))
+        except PermissionError:
+            return True                  # покажем как «нет доступа», а не спрячем
+        except Exception:
+            return False
+
+    try:
+        folders = json.loads(SHARE_FOLDERS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        folders = [str(d) for d in subdirs(SHARE_ROOT)]
+        for d in subdirs(_desktop_dir()):
+            if has_ipa(d):
+                folders.append(str(d))
+            folders.extend(str(x) for x in subdirs(d) if has_ipa(x))
+    out, seen = [], set()
+    for f in folders:
+        p = Path(f)
+        try:
+            real = os.path.realpath(p)
+        except Exception:
+            real = str(p)
+        if real in seen:
+            continue
+        seen.add(real)
+        # os.listdir, а не glob: glob при запрете macOS молча отдаёт пустоту.
+        try:
+            if p.is_dir():
+                n = sum(1 for x in os.listdir(p) if x.lower().endswith(".ipa"))
+                out.append({"path": str(p), "name": p.name, "count": n})
+        except PermissionError:
+            out.append({"path": str(p), "name": p.name, "count": None})
+    return sorted(out, key=lambda f: f["name"].lower())
+
+
+def _share_ipa_meta(path: Path) -> dict:
+    """Что за приложение и, главное, ПОД КАКИМ Apple ID его выгружали: другу
+    нужно войти именно в этот аккаунт, иначе приложение так и будет вылетать."""
+    import plistlib
+    import zipfile
+    st = path.stat()
+    key = (str(path), st.st_mtime, st.st_size)
+    if key in _ipa_meta_cache:
+        return _ipa_meta_cache[key]
+    meta = {"file": path.name, "title": path.stem, "size": st.st_size,
+            "bundle_id": "", "version": "", "account": ""}
+    try:
+        with zipfile.ZipFile(path) as z:
+            if "iTunesMetadata.plist" in z.namelist():
+                md = plistlib.loads(z.read("iTunesMetadata.plist"))
+                acc = (md.get("com.apple.iTunesStore.downloadInfo") or {}).get("accountInfo") or {}
+                meta["bundle_id"] = md.get("softwareVersionBundleId") or ""
+                meta["version"] = str(md.get("bundleShortVersionString") or "")
+                meta["account"] = md.get("apple-id") or md.get("userName") or acc.get("AppleID") or ""
+        if not meta["bundle_id"] or not meta["version"]:
+            ident = _read_ipa_identity(path) or {}
+            meta["bundle_id"] = meta["bundle_id"] or ident.get("bundle_id", "")
+            meta["version"] = meta["version"] or ident.get("version", "")
+    except Exception as e:
+        meta["error"] = str(e)[:120]
+    _ipa_meta_cache[key] = meta
+    return meta
+
+
+def share_list(folder: str) -> dict:
+    if folder not in {f["path"] for f in share_folders()}:
+        return {"ok": False, "error": "Нет такой папки"}
+    try:
+        files = sorted((Path(folder) / x for x in os.listdir(folder) if x.lower().endswith(".ipa")),
+                       key=lambda p: p.name.lower())
+        apps = [_share_ipa_meta(p) for p in files]
+    except PermissionError:
+        return {"ok": False, "error": "macOS не даёт SideKit читать эту папку. Разреши доступ: "
+                "Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску "
+                "→ «+» → SideKit, затем перезапусти SideKit."}
+    return {"ok": True, "folder": folder, "apps": apps}
+
+
+def _share_page(token: str, items: list, prefix: str) -> str:
+    import html
+    rows = []
+    for i, it in enumerate(items):
+        url = f"itms-services://?action=download-manifest&url={prefix}/{token}/{i}.plist"
+        rows.append(f'<a class="b" href="{html.escape(url)}">{html.escape(it["title"])}'
+                    f'<small>{html.escape(it.get("version") or "")} · {it["size"] / 1e6:.0f} МБ</small></a>')
+    return ("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Установка приложений</title><style>"
+            "body{font-family:-apple-system,sans-serif;margin:20px;font-size:17px;background:#f5f5f7}"
+            "h2{margin:4px 0 6px}.n{color:#666;font-size:14px;margin-bottom:14px}"
+            ".b{display:block;padding:15px 16px;margin:10px 0;background:#0a84ff;color:#fff;"
+            "border-radius:14px;text-decoration:none;font-weight:600}"
+            ".b small{display:block;font-weight:400;opacity:.85;font-size:13px;margin-top:2px}"
+            "</style></head><body><h2>Установка приложений</h2>"
+            "<div class='n'>Открывать в Safari. Нажмите на приложение → «Установить».</div>"
+            + "".join(rows) + "</body></html>")
+
+
+def _share_manifest(token: str, i: int, it: dict, prefix: str) -> str:
+    from xml.sax.saxutils import escape
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict><key>items</key><array><dict>'
+            '<key>assets</key><array><dict><key>kind</key><string>software-package</string>'
+            f'<key>url</key><string>{prefix}/{token}/{i}.ipa</string></dict></array>'
+            '<key>metadata</key><dict>'
+            f'<key>bundle-identifier</key><string>{escape(it.get("bundle_id") or "")}</string>'
+            f'<key>bundle-version</key><string>{escape(it.get("version") or "1.0")}</string>'
+            '<key>kind</key><string>software</string>'
+            f'<key>title</key><string>{escape(it["title"])}</string>'
+            '</dict></dict></array></dict></plist>')
+
+
+class _ShareHandler(BaseHTTPRequestHandler):
+    """Отдаёт наружу ТОЛЬКО текущую раздачу: страницу, манифесты и выбранные
+    .ipa по номеру. Без верного токена — 404, файлы вне списка недоступны."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _plain(self, code, text, ctype="text/plain; charset=utf-8", head=False):
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self._serve(head=True)
+
+    def do_GET(self):
+        self._serve(head=False)
+
+    def _serve(self, head):
+        try:
+            parts = self.path.split("?")[0].strip("/").split("/")
+            with _share_lock:
+                token, items, prefix = _share["token"], list(_share["items"]), _share["prefix"]
+            if not token or parts[0] != token:
+                return self._plain(404, "Раздача выключена или ссылка устарела.", head=head)
+            if len(parts) == 1:
+                return self._plain(200, _share_page(token, items, prefix), "text/html; charset=utf-8", head)
+            m = re.fullmatch(r"(\d+)\.(plist|ipa)", parts[1]) if len(parts) == 2 else None
+            if not m or int(m.group(1)) >= len(items):
+                return self._plain(404, "Не найдено", head=head)
+            i = int(m.group(1))
+            if m.group(2) == "plist":
+                return self._plain(200, _share_manifest(token, i, items[i], prefix), "text/xml; charset=utf-8", head)
+            self._send_file(Path(items[i]["path"]), head)
+        except ConnectionError:
+            pass
+
+    def _send_file(self, path: Path, head: bool):
+        size = path.stat().st_size
+        start, end = 0, size - 1
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        length = end - start + 1
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        if head:
+            return
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(256 * 1024, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+
+def share_status() -> dict:
+    with _share_lock:
+        token, items = _share["token"], list(_share["items"])
+        folder, started, prefix = _share["folder"], _share["started"], _share["prefix"]
+    active = bool(token) and _share_tunnel is not None and _share_tunnel.poll() is None
+    return {"ok": True, "available": share_available(), "active": active,
+            "url": f"{prefix}/{token}/" if active else "",
+            "folder": folder if active else "", "started": started if active else 0,
+            "apps": [{"title": it["title"], "version": it["version"], "account": it["account"]}
+                     for it in items] if active else []}
+
+
+def share_stop() -> dict:
+    global _share_tunnel
+    with _share_lock:
+        _share.update(token=None, items=[], folder="", started=0, prefix="")
+    tunnel, _share_tunnel = _share_tunnel, None
+    if tunnel is not None and tunnel.poll() is None:
+        tunnel.terminate()
+        try:
+            tunnel.wait(timeout=5)
+        except Exception:
+            tunnel.kill()
+    return {"ok": True, "active": False}
+
+
+def _open_tunnel(remote_port: int):
+    return subprocess.Popen(
+        _share_ssh_base()[:1] + ["-N", "-o", "ExitOnForwardFailure=yes",
+                                 "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+                                 "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{SHARE_PORT}"]
+        + _share_ssh_base()[1:],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        text=True, **NO_CONSOLE)
+
+
+def _tunnel_err(t) -> str:
+    try:
+        return (t.stderr.read() or "").strip()[-300:]
+    except Exception:
+        return ""
+
+
+def _start_tunnel() -> tuple:
+    """Поднимает туннель; возвращает (процесс, публичный адрес, ошибка)."""
+    if _share_mode == "root":
+        # Старый туннель, оборванный без выхода (перезапуск SideKit), может
+        # держать порт на сервере — тогда новый не встанет. Снимаем только
+        # слушающий sshd на этом порту, к Caddy и роботам это не относится.
+        try:
+            subprocess.run(_share_ssh_base() + [
+                f"pid=$(ss -ltnpH 'sport = :{SHARE_ROOT_PORT}' | grep -o 'pid=[0-9]*' "
+                "| head -1 | cut -d= -f2); [ -n \"$pid\" ] && "
+                "[ \"$(ps -o comm= -p $pid)\" = sshd ] && kill $pid; true"],
+                capture_output=True, timeout=20, **NO_CONSOLE)
+        except Exception:
+            pass
+        t = _open_tunnel(SHARE_ROOT_PORT)
+        return t, f"https://{SHARE_HOST}/mac", ""
+    # Ключ ipashare: занимаем первый свободный слот. Если слот занят (другая
+    # машина раздаёт или висит старый туннель), ssh сразу выходит — берём
+    # следующий. Так несколько машин раздают одновременно без настроек.
+    err = ""
+    for port in SHARE_SLOTS:
+        t = _open_tunnel(port)
+        for _ in range(8):
+            if t.poll() is not None:
+                break
+            time.sleep(0.5)
+        if t.poll() is None:
+            return t, f"https://{SHARE_HOST}/p{port}", ""
+        err = _tunnel_err(t)
+        if "forwarding failed" not in err:
+            break                        # не занятость слота, а настоящая ошибка
+    return None, "", err
+
+
+def share_start(folder: str, files: list) -> dict:
+    """Включает раздачу выбранных .ipa одной ссылкой и проверяет всю цепочку
+    снаружи (сервер → туннель → эта машина), прежде чем отдать ссылку."""
+    global _share_server, _share_tunnel
+    if not share_available():
+        return {"ok": False, "error": "У этого компьютера нет доступа к раздаче по ссылке."}
+    if folder not in {f["path"] for f in share_folders()}:
+        return {"ok": False, "error": "Нет такой папки"}
+    items = []
+    for name in files or []:
+        p = Path(folder) / Path(str(name)).name      # только имя: из папки не выйти
+        if p.suffix.lower() == ".ipa" and p.is_file():
+            items.append(dict(_share_ipa_meta(p), path=str(p)))
+    if not items:
+        return {"ok": False, "error": "Не выбрано ни одного приложения"}
+    import secrets
+    if _share_server is None:
+        try:
+            _share_server = ThreadingHTTPServer(("127.0.0.1", SHARE_PORT), _ShareHandler)
+        except OSError as e:
+            return {"ok": False, "error": f"Порт {SHARE_PORT} занят: {e}"}
+        threading.Thread(target=_share_server.serve_forever, daemon=True).start()
+    prefix = _share["prefix"]
+    if _share_tunnel is None or _share_tunnel.poll() is not None:
+        _share_tunnel, prefix, err = _start_tunnel()
+        if _share_tunnel is None:
+            remember_error("раздача по ссылке", err or "туннель не поднялся")
+            return {"ok": False, "error": "Не удалось включить раздачу: " + (err or "сервер не ответил")}
+    with _share_lock:
+        _share.update(token=secrets.token_urlsafe(9), items=items, folder=folder,
+                      started=time.time(), prefix=prefix)
+        token = _share["token"]
+    err = ""
+    for _ in range(15):
+        if _share_tunnel is None or _share_tunnel.poll() is not None:
+            err = _tunnel_err(_share_tunnel) if _share_tunnel else err
+            break
+        try:
+            if _fetch(f"{prefix}/{token}/", timeout=6):
+                return share_status()
+        except Exception as e:
+            err = str(e)[:200]
+        time.sleep(1)
+    share_stop()
+    remember_error("раздача по ссылке", err or "туннель не поднялся")
+    return {"ok": False, "error": "Не удалось включить раздачу: " + (err or "сервер не ответил")}
+
+
+import atexit as _atexit
+_atexit.register(share_stop)        # закрыли SideKit — туннель не остаётся висеть
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -4054,9 +4512,16 @@ class Handler(BaseHTTPRequestHandler):
                 status = get_status()
                 status["version"] = SERVER_VERSION
                 status["update"] = update_note()
+                status["share"] = {"available": share_available()}
                 status["access"] = {"allowed": access_allowed(),
                                     "reason": _access.get("reason", "")}
                 self._send_json(status)
+            elif path == "/api/share-status":
+                self._send_json(share_status())
+            elif path == "/api/share-folders":
+                self._send_json({"ok": True, "folders": share_folders()})
+            elif path == "/api/share-list":
+                self._send_json(share_list(query.get("folder", "")))
             elif path == "/api/devices":
                 devices = list_devices()
                 for found in (devices.get("devices") or []):
@@ -4204,6 +4669,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(apply_update_now())
             elif path == "/api/update-now":
                 self._send_json(update_now())
+            elif path == "/api/share-start":
+                self._send_json(share_start(body.get("folder", ""), body.get("files") or []))
+            elif path == "/api/share-stop":
+                self._send_json(share_stop())
             elif path == "/api/report":
                 self._send_json(start_report())
             elif path == "/api/sync-db":

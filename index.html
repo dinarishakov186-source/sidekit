@@ -307,6 +307,23 @@
   }
   .device-menu button:hover { background: #f2f2f7; }
   .info-card { width: 430px; text-align: left; max-height: 78vh; overflow-y: auto; }
+  .share-card { width: 460px; text-align: left; max-height: 82vh; overflow-y: auto; }
+  .share-card .modal-title { text-align: center; }
+  .share-folder { display: block; width: 100%; text-align: left; margin: 6px 0; padding: 11px 13px;
+    border: 1px solid #e3e3e8; border-radius: 10px; background: #fafafc; font-size: 14px; cursor: pointer; }
+  .share-folder:hover { background: #f0f0f5; }
+  .share-folder small { color: #8a8a8e; margin-left: 6px; }
+  .share-app { display: flex; align-items: flex-start; gap: 9px; padding: 8px 4px;
+    border-bottom: 1px solid #f0f0f3; font-size: 13.5px; cursor: pointer; }
+  .share-app input { margin-top: 3px; }
+  .share-app .sub { color: #8a8a8e; font-size: 11.5px; margin-top: 1px; }
+  .share-tools { display: flex; justify-content: space-between; margin: 4px 0 8px; font-size: 12px; }
+  .share-tools button { border: none; background: none; color: #0071e3; cursor: pointer; font-size: 12px; padding: 0; }
+  .share-warn { background: #fff4e5; color: #8a5300; border-radius: 9px; padding: 8px 10px;
+    font-size: 12px; margin: 8px 0; line-height: 1.4; }
+  .share-link { width: 100%; box-sizing: border-box; padding: 9px; border: 1px solid #d2d2d7;
+    border-radius: 8px; font-size: 12.5px; margin: 6px 0; }
+  .share-stop { background: #e5484d !important; margin-top: 8px; }
   .info-card .modal-title { text-align: center; }
   .info-rows { margin: 4px 0 16px; }
   .info-row {
@@ -376,6 +393,7 @@
          а попасть по ней случайно - неприятно. -->
     <button class="sidebar-btn report-btn" id="diagnoseBtn" style="display:none"
             onclick="runDiagnose(this)">🔌 Почему телефон не виден</button>
+    <button class="sidebar-btn report-btn" id="shareBtn" style="display:none" onclick="openShare()">📤 Раздача по ссылке</button>
     <button class="sidebar-btn report-btn" onclick="sendReport(this)">🧾 Сообщить об ошибке</button>
     <button class="sidebar-btn report-btn" id="updateAppBtn" onclick="updateApp(this)">⬆️ Обновить приложение</button>
     <div class="version-line" id="versionLine"></div>
@@ -394,6 +412,14 @@
       <div id="infoStorage"></div>
       <div id="infoRows" class="info-rows"></div>
       <button class="modal-btn" onclick="document.getElementById('infoModal').classList.remove('on')">Закрыть</button>
+    </div>
+  </div>
+
+  <div class="modal-back" id="shareModal">
+    <div class="modal-card share-card">
+      <div class="modal-title" id="shareTitle">Раздача по ссылке</div>
+      <div id="shareBody"></div>
+      <button class="modal-later" onclick="closeShare()">Закрыть</button>
     </div>
   </div>
 
@@ -728,6 +754,8 @@ async function checkUpdateNote() {
     if (st.version) {
       document.getElementById("versionLine").textContent = "версия " + st.version;
     }
+    document.getElementById("shareBtn").style.display =
+      (st.share && st.share.available) ? "" : "none";
     const box = document.getElementById("updateNote");
     if (!st.update || !st.update.available) {
       box.classList.remove("on");
@@ -793,6 +821,143 @@ async function applyUpdate(btn) {
     // Связь рвётся ровно в момент перезапуска - это нормально.
     setTimeout(() => location.reload(), 3000);
   }
+}
+
+// ---- Раздача по ссылке: папка → галочки → «Раздать» → одна ссылка для друга.
+let shareFolder = "";
+let shareApps = [];
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function mb(bytes) { return Math.round(bytes / 1e6) + " МБ"; }
+
+async function openShare() {
+  document.getElementById("shareModal").classList.add("on");
+  const body = document.getElementById("shareBody");
+  body.replaceChildren(el("div", "modal-note", "Загружаю…"));
+  const st = await api("GET", "/api/share-status");
+  if (st.active) renderShareActive(st); else shareFolders();
+}
+
+function closeShare() { document.getElementById("shareModal").classList.remove("on"); }
+
+async function shareFolders() {
+  document.getElementById("shareTitle").textContent = "Раздача по ссылке";
+  const body = document.getElementById("shareBody");
+  const r = await api("GET", "/api/share-folders");
+  body.replaceChildren(el("div", "modal-note", "Чьи приложения раздаём?"));
+  if (!r.folders || !r.folders.length) {
+    body.append(el("div", "share-warn", "Папки с приложениями не найдены."));
+    return;
+  }
+  for (const f of r.folders) {
+    const b = el("button", "share-folder", "📁 " + f.name);
+    b.append(el("small", "", f.count === null ? "нет доступа" : f.count + " шт."));
+    b.onclick = () => shareOpenFolder(f.path, f.name);
+    body.append(b);
+  }
+}
+
+async function shareOpenFolder(path, name) {
+  document.getElementById("shareTitle").textContent = name;
+  const body = document.getElementById("shareBody");
+  body.replaceChildren(el("div", "modal-note", "Читаю папку…"));
+  const r = await api("GET", "/api/share-list?folder=" + encodeURIComponent(path));
+  if (!r.ok) { body.replaceChildren(el("div", "share-warn", r.error || "Не получилось")); return; }
+  shareFolder = path;
+  shareApps = r.apps || [];
+  const tools = el("div", "share-tools");
+  const back = el("button", "", "← папки"); back.onclick = shareFolders;
+  const all = el("button", "", "выбрать все");
+  tools.append(back, all);
+  const list = el("div");
+  for (const a of shareApps) {
+    const row = el("label", "share-app");
+    const cb = el("input"); cb.type = "checkbox"; cb.value = a.file;
+    cb.onchange = updateSharePick;
+    const txt = el("div");
+    txt.append(el("div", "", a.title));
+    txt.append(el("div", "sub", [a.version, mb(a.size), a.account ? "вход: " + a.account : "аккаунт неизвестен"]
+      .filter(Boolean).join(" · ")));
+    row.append(cb, txt);
+    list.append(row);
+  }
+  all.onclick = () => { list.querySelectorAll("input").forEach(c => c.checked = true); updateSharePick(); };
+  const warn = el("div", "share-warn"); warn.id = "shareWarn"; warn.style.display = "none";
+  const go = el("button", "modal-btn", "Раздать выбранные"); go.id = "shareGo"; go.disabled = true;
+  go.style.marginTop = "12px";
+  go.onclick = () => shareStart(go);
+  body.replaceChildren(tools, list, warn, go);
+}
+
+function shareChecked() {
+  return [...document.querySelectorAll("#shareBody .share-app input:checked")].map(c => c.value);
+}
+
+function updateSharePick() {
+  const files = shareChecked();
+  const go = document.getElementById("shareGo");
+  go.disabled = !files.length;
+  go.textContent = files.length ? "Раздать выбранные (" + files.length + ")" : "Раздать выбранные";
+  // Приложение запустится только после входа в ТОТ аккаунт, под которым его
+  // выгружали. Разные аккаунты в одной раздаче — другу придётся входить в каждый.
+  const accounts = new Set(shareApps.filter(a => files.includes(a.file)).map(a => a.account || "?"));
+  const warn = document.getElementById("shareWarn");
+  warn.style.display = accounts.size > 1 ? "" : "none";
+  warn.textContent = "Выбраны приложения с разных аккаунтов (" + [...accounts].join(", ")
+    + "). Каждое запустится только после входа в свой аккаунт.";
+}
+
+async function shareStart(btn) {
+  btn.disabled = true;
+  btn.textContent = "Включаю раздачу…";
+  const r = await api("POST", "/api/share-start", { folder: shareFolder, files: shareChecked() });
+  if (!r.ok || !r.active) {
+    btn.disabled = false;
+    btn.textContent = "Раздать выбранные";
+    const warn = document.getElementById("shareWarn");
+    warn.style.display = "";
+    warn.textContent = r.error || "Не удалось включить раздачу";
+    return;
+  }
+  renderShareActive(r);
+}
+
+function renderShareActive(st) {
+  document.getElementById("shareTitle").textContent = "Раздача включена";
+  const body = document.getElementById("shareBody");
+  const note = el("div", "modal-note",
+    "Отправь ссылку другу. Открывать в Safari: нажал приложение → «Установить». "
+    + "Без входа в аккаунт приложение вылетает — это нормально.");
+  note.style.marginBottom = "8px";
+  const link = el("input", "share-link"); link.readOnly = true; link.value = st.url;
+  link.onclick = () => link.select();
+  const copy = el("button", "modal-btn", "Скопировать ссылку");
+  copy.onclick = async () => {
+    link.select();
+    try { await navigator.clipboard.writeText(st.url); } catch (e) { document.execCommand("copy"); }
+    copy.textContent = "Скопировано ✓";
+    setTimeout(() => copy.textContent = "Скопировать ссылку", 2000);
+  };
+  const accounts = [...new Set(st.apps.map(a => a.account).filter(Boolean))];
+  const acc = el("div", "modal-note", "Вход для друга: " + (accounts.join(", ") || "аккаунт неизвестен"));
+  acc.style.margin = "10px 0 4px";
+  const list = el("div");
+  for (const a of st.apps) list.append(el("div", "share-app", "• " + a.title + (a.version ? " " + a.version : "")));
+  const stop = el("button", "modal-btn share-stop", "Выключить раздачу");
+  stop.onclick = () => shareStop(stop);
+  body.replaceChildren(note, link, copy, acc, list, stop);
+}
+
+async function shareStop(btn) {
+  btn.disabled = true;
+  await api("POST", "/api/share-stop", {});
+  shareFolders();
 }
 
 async function updateApp(btn) {
@@ -2011,6 +2176,7 @@ async function checkAppleIdStatus() {
   await checkAppleIdStatus();
   await loadDevices();
   checkUpdateNote();
+  setTimeout(checkUpdateNote, 8000);     // кнопка «Раздача» — после фоновой проверки доступа к серверу
   setInterval(checkUpdateNote, 60000);   // раз в минуту, запрос местный и дешёвый
 })();
 </script>

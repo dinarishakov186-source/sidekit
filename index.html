@@ -755,7 +755,7 @@ async function checkUpdateNote() {
       document.getElementById("versionLine").textContent = "версия " + st.version;
     }
     document.getElementById("shareBtn").style.display =
-      (st.share && st.share.available) ? "" : "none";
+      (st.share && (st.share.available || st.share.can_request)) ? "" : "none";
     const box = document.getElementById("updateNote");
     if (!st.update || !st.update.available) {
       box.classList.remove("on");
@@ -841,7 +841,38 @@ async function openShare() {
   const body = document.getElementById("shareBody");
   body.replaceChildren(el("div", "modal-note", "Загружаю…"));
   const st = await api("GET", "/api/share-status");
-  if (st.active) renderShareActive(st); else shareFolders();
+  if (st.active) renderShareActive(st);
+  else if (st.available) shareFolders();
+  else renderShareRequest(st);
+}
+
+// Доступа к раздаче ещё нет: запросить его у Динара (он разрешает в RemoteKit).
+function renderShareRequest(st) {
+  document.getElementById("shareTitle").textContent = "Раздача по ссылке";
+  const body = document.getElementById("shareBody");
+  const texts = {
+    "": "Этому компьютеру раздача пока не разрешена. Нажми «Запросить доступ» — Динар разрешит, и здесь появятся папки с приложениями.",
+    "pending": "Запрос отправлен. Ждём, пока Динар разрешит. Можно закрыть окно — как разрешит, раздача появится сама.",
+    "denied": "Динар не разрешил раздачу с этого компьютера. Можно запросить ещё раз.",
+    "revoked": "Доступ к раздаче с этого компьютера отозван. Можно запросить ещё раз.",
+  };
+  const status = st.request || "";
+  const note = el("div", "modal-note", texts[status] !== undefined ? texts[status] : texts[""]);
+  const btn = el("button", "modal-btn", status === "pending" ? "Проверить" : "Запросить доступ");
+  btn.onclick = async () => {
+    btn.disabled = true;
+    btn.textContent = status === "pending" ? "Проверяю…" : "Отправляю…";
+    const r = status === "pending" ? await api("GET", "/api/share-status")
+                                   : await api("POST", "/api/share-request", {});
+    if (r.ok === false) {
+      btn.disabled = false;
+      btn.textContent = "Запросить доступ";
+      note.textContent = r.error || "Не получилось";
+      return;
+    }
+    if (r.available) shareFolders(); else renderShareRequest(r);
+  };
+  body.replaceChildren(note, btn);
 }
 
 function closeShare() { document.getElementById("shareModal").classList.remove("on"); }

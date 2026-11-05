@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-11-05.139-ipatool-2.7.0"
+SERVER_VERSION = "2026-11-05.141-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4030,6 +4030,9 @@ SHARE_ROOT_PORT = 18790
 SHARE_SLOTS = range(18791, 18800)
 SHARE_KEY = LOCK_DIR / "share_key"
 SHARE_KNOWN_HOSTS = LOCK_DIR / "share_known_hosts"
+# Состояние запроса доступа: pending / approved / denied / revoked. Файла нет,
+# а ключ есть — значит ключ выдан вручную (винда BestBrand), это «разрешено».
+SHARE_ACCESS_FILE = LOCK_DIR / "share_access.json"
 SHARE_FOLDERS_FILE = LOCK_DIR / "share_folders.json"
 SHARE_ROOT = Path.home() / "SideKit Раздача"
 _share = {"token": None, "items": [], "folder": "", "started": 0, "prefix": ""}
@@ -4037,6 +4040,8 @@ _share_lock = threading.Lock()
 _share_server = None
 _share_tunnel = None
 _share_mode = None                       # None (не проверено) | "" (нет) | "root" | "key"
+_share_checking = False                  # идёт фоновая проверка доступа
+_share_last_refresh = 0.0
 _ipa_meta_cache: dict = {}
 
 
@@ -4059,12 +4064,105 @@ def _share_ssh_base() -> list:
     return [_ssh_exe() or "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SHARE_ROOT_SSH]
 
 
+def _ssh_keygen_exe() -> str | None:
+    exe = shutil.which("ssh-keygen")
+    if not exe and IS_WINDOWS:
+        p = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh-keygen.exe"
+        exe = str(p) if p.exists() else None
+    return exe
+
+
+def _share_request_status() -> str:
+    try:
+        return str(json.loads(SHARE_ACCESS_FILE.read_text(encoding="utf-8")).get("status") or "")
+    except Exception:
+        return ""
+
+
+def _set_share_request_status(status: str) -> None:
+    try:
+        SHARE_ACCESS_FILE.write_text(json.dumps({"status": status, "at": int(time.time())}),
+                                     encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _guard_share(path: str, payload: dict | None = None) -> dict:
+    import urllib.request
+    req = urllib.request.Request(
+        GUARD_URL + path, method="POST" if payload is not None else "GET",
+        data=None if payload is None else json.dumps(payload).encode("utf-8"),
+        headers={"X-Token": RELAY_TOKEN, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _refresh_share_request() -> str:
+    """Спрашивает сервер, что решил Динар. Разрешили — включаем раздачу."""
+    global _share_mode
+    try:
+        status = _guard_share("/share/state?id=" + install_id()).get("status") or ""
+    except Exception:
+        return _share_request_status()
+    if status:
+        _set_share_request_status(status)
+    if status == "approved" and SHARE_KEY.exists():
+        _share_mode = "key"
+    elif status in ("denied", "revoked") and _share_mode == "key":
+        _share_mode = ""
+    return status
+
+
+def share_request() -> dict:
+    """Кнопка «Запросить доступ»: делает свой ssh-ключ (закрытая часть не
+    покидает компьютер) и отправляет открытую на сервер. Работать начнёт
+    только после «Разрешить» у Динара в RemoteKit Console."""
+    keygen = _ssh_keygen_exe()
+    if not keygen or not _ssh_exe():
+        return {"ok": False, "error": "На этом компьютере нет ssh — раздача здесь не получится."}
+    if not SHARE_KEY.exists():
+        import socket as _s
+        r = subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C",
+                            "sidekit-" + re.sub(r"[^A-Za-z0-9-]", "", _s.gethostname())[:30],
+                            "-f", str(SHARE_KEY)], capture_output=True, text=True,
+                           timeout=30, **NO_CONSOLE)
+        if r.returncode != 0 or not SHARE_KEY.exists():
+            return {"ok": False, "error": "Не получилось сделать ключ: " + (r.stderr or r.stdout)[-200:]}
+        if IS_WINDOWS:
+            # ssh на винде откажется от ключа, который могут читать другие пользователи.
+            subprocess.run(["icacls", str(SHARE_KEY), "/inheritance:r", "/grant:r",
+                            os.environ.get("USERNAME", "") + ":F"],
+                           capture_output=True, timeout=20, **NO_CONSOLE)
+    try:
+        guard_register()                 # сервер должен знать эту установку
+        pub = Path(str(SHARE_KEY) + ".pub").read_text(encoding="utf-8").strip()
+        res = _guard_share("/share/request", {"install_id": install_id(), "pubkey": pub})
+    except Exception as e:
+        return {"ok": False, "error": "Сервер не ответил: " + str(e)[:150]}
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("error") or "сервер отказал"}
+    _set_share_request_status(res.get("status") or "pending")
+    _refresh_share_request()
+    return share_status()
+
+
 def _check_share_access() -> None:
+    global _share_mode, _share_checking
+    try:
+        _check_share_access_inner()
+    finally:
+        _share_checking = False
+
+
+def _check_share_access_inner() -> None:
     global _share_mode
     mode = ""
     if _ssh_exe():
         if SHARE_KEY.exists():
-            mode = "key"                 # проверится по-настоящему при включении
+            req = _share_request_status()
+            if req == "pending":
+                req = _refresh_share_request()
+            mode = "key" if req in ("", "approved") else ""
         elif IS_MAC:
             try:
                 r = subprocess.run([_ssh_exe(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
@@ -4079,11 +4177,19 @@ def _check_share_access() -> None:
 def share_available() -> bool:
     """Может ли эта машина раздавать. Проверка (до 20 с) идёт в фоне один раз,
     чтобы не тормозить /api/status; пока идёт — кнопки нет."""
-    global _share_mode
+    global _share_mode, _share_checking
     if _share_mode is None:
         _share_mode = ""
+        _share_checking = True
         threading.Thread(target=_check_share_access, daemon=True).start()
     return bool(_share_mode)
+
+
+def share_can_request() -> bool:
+    """Показывать ли кнопку раздачи там, где доступа ещё нет: есть ssh и это
+    не Мак Динара (у него свой доступ)."""
+    return (not _share_checking and _share_mode != "root"
+            and bool(_ssh_exe() and _ssh_keygen_exe()))
 
 
 def _desktop_dir() -> Path:
@@ -4316,7 +4422,17 @@ def share_status() -> dict:
         token, items = _share["token"], list(_share["items"])
         folder, started, prefix = _share["folder"], _share["started"], _share["prefix"]
     active = bool(token) and _share_tunnel is not None and _share_tunnel.poll() is None
+    request = ""
+    if SHARE_KEY.exists() and _share_mode != "root":
+        request = _share_request_status()
+        # Сверяемся с сервером: ждём разрешения — или проверяем, не отозвали
+        # ли уже выданное (не чаще раза в 30 с; файла нет = ключ выдан вручную).
+        global _share_last_refresh
+        if request and (request == "pending" or time.time() - _share_last_refresh > 30):
+            _share_last_refresh = time.time()
+            request = _refresh_share_request()
     return {"ok": True, "available": share_available(), "active": active,
+            "can_request": share_can_request(), "request": request,
             "url": f"{prefix}/{token}/" if active else "",
             "folder": folder if active else "", "started": started if active else 0,
             "apps": [{"title": it["title"], "version": it["version"], "account": it["account"]}
@@ -4414,6 +4530,12 @@ def share_start(folder: str, files: list) -> dict:
     if _share_tunnel is None or _share_tunnel.poll() is not None:
         _share_tunnel, prefix, err = _start_tunnel()
         if _share_tunnel is None:
+            if "Permission denied" in err and _share_mode == "key":
+                # Сервер не принял ключ — значит доступ отозвали или не дали.
+                status = _refresh_share_request()
+                if status != "approved":
+                    return {"ok": False, "error": "Доступ к раздаче с этого компьютера отозван. "
+                            "Можно запросить снова."}
             remember_error("раздача по ссылке", err or "туннель не поднялся")
             return {"ok": False, "error": "Не удалось включить раздачу: " + (err or "сервер не ответил")}
     with _share_lock:
@@ -4512,7 +4634,8 @@ class Handler(BaseHTTPRequestHandler):
                 status = get_status()
                 status["version"] = SERVER_VERSION
                 status["update"] = update_note()
-                status["share"] = {"available": share_available()}
+                status["share"] = {"available": share_available(),
+                                   "can_request": share_can_request()}
                 status["access"] = {"allowed": access_allowed(),
                                     "reason": _access.get("reason", "")}
                 self._send_json(status)
@@ -4673,6 +4796,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(share_start(body.get("folder", ""), body.get("files") or []))
             elif path == "/api/share-stop":
                 self._send_json(share_stop())
+            elif path == "/api/share-request":
+                self._send_json(share_request())
             elif path == "/api/report":
                 self._send_json(start_report())
             elif path == "/api/sync-db":

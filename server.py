@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-11-05.141-ipatool-2.7.0"
+SERVER_VERSION = "2026-11-16.142-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1794,7 +1794,7 @@ _configurator_last_catch = None
 # ставят на свои телефоны. Скачивание — только там, где работает; установка —
 # где угодно. Сервер тот же, что держит общую базу (VPS), транзит с авто-уборкой.
 # ---------------------------------------------------------------------------
-RELAY_URL = "http://195.19.7.162:8900"
+RELAY_URL = "http://95.105.28.35:8900"
 RELAY_TOKEN = "7_aR8EoQKVYR-Ok6QpS_QVAvPk5zz5iTrJA9hhPEQFg"
 RECEIVED_DIR = LOCK_DIR / "received_ipa"
 
@@ -1820,7 +1820,7 @@ def _relay_req(path: str, method: str = "GET", data=None, headers=None, timeout=
 # порт 8901) и узнаёт, не забанена ли она. Сбой связи НЕ блокирует (fail-open):
 # держим последний известный вердикт, чтобы сбой сервера не запер своих.
 # ---------------------------------------------------------------------------
-GUARD_URL = os.environ.get("SIDEKIT_GUARD_URL", "http://195.19.7.162:8901")
+GUARD_URL = os.environ.get("SIDEKIT_GUARD_URL", "http://95.105.28.35:8901")
 INSTALL_ID_FILE = LOCK_DIR / "install_id"
 ACCESS_CACHE_FILE = LOCK_DIR / "access.json"
 _access = {"allowed": True, "banned": False, "reason": "", "checked": 0}
@@ -4018,8 +4018,8 @@ def sign_ipa(ipa_path: str, cert_path: str, cert_password: str, profile_path: st
 # кнопки просто нет. Раздача живёт, пока её не выключили или открыт SideKit.
 # ---------------------------------------------------------------------------
 SHARE_PORT = 8790
-SHARE_HOST = "195-19-7-162.sslip.io"
-SHARE_SERVER_IP = "195.19.7.162"
+SHARE_HOST = "95-105-28-35.sslip.io"
+SHARE_SERVER_IP = "95.105.28.35"
 # Мак Динара ходит на сервер своим ssh-доступом (алиас vps) и держит порт 18790
 # (адрес /mac/). Все остальные машины — винды семьи и т.п. — ходят ключом
 # share_key от пользователя ipashare: ключ на сервере ограничен так, что умеет
@@ -5154,7 +5154,7 @@ def adopt_update_if_ready() -> None:
 # Общая база на своём сервере: программы сами отправляют туда найденные номера
 # приложений и забирают чужие. Ключ лежит здесь же - он защищает не тайну (в
 # базе только общедоступные номера из App Store), а от случайного мусора извне.
-DB_SYNC_URL = "http://195.19.7.162:8900/db"
+DB_SYNC_URL = "http://95.105.28.35:8900/db"
 DB_SYNC_TOKEN = "7_aR8EoQKVYR-Ok6QpS_QVAvPk5zz5iTrJA9hhPEQFg"
 DB_SYNC_FILE = LOCK_DIR / "db_sync.json"
 

@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-11-16.142-ipatool-2.7.0"
+SERVER_VERSION = "2026-12-07.143-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4353,15 +4353,35 @@ class _ShareHandler(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(body)
 
+    def _plain_bytes(self, code, body: bytes, ctype, head=False):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
     def do_HEAD(self):
         self._serve(head=True)
 
     def do_GET(self):
         self._serve(head=False)
 
-    def _serve(self, head):
+    def do_POST(self):
+        self._serve(head=False, method="POST")
+
+    def do_DELETE(self):
+        self._serve(head=False, method="DELETE")
+
+    def _serve(self, head, method=None):
         try:
             parts = self.path.split("?")[0].strip("/").split("/")
+            if parts[0] == "m":
+                return _MobileRoutes(self, _share_prefix).handle(
+                    method or ("HEAD" if head else "GET"), [p for p in parts[1:] if p], head)
+            if method:
+                return self._plain(405, "Не поддерживается")
             with _share_lock:
                 token, items, prefix = _share["token"], list(_share["items"]), _share["prefix"]
             if not token or parts[0] != token:
@@ -4375,10 +4395,17 @@ class _ShareHandler(BaseHTTPRequestHandler):
             if m.group(2) == "plist":
                 return self._plain(200, _share_manifest(token, i, items[i], prefix), "text/xml; charset=utf-8", head)
             self._send_file(Path(items[i]["path"]), head)
-        except ConnectionError:
+        except (ConnectionError, TimeoutError):
             pass
+        except Exception as e:
+            remember_error("раздача: запрос", type(e).__name__ + ": " + str(e)[:200])
+            try:
+                self._plain(500, "Ошибка SideKit")
+            except Exception:
+                pass
 
-    def _send_file(self, path: Path, head: bool):
+    def _send_file(self, path: Path, head: bool) -> int:
+        """Отдаёт файл (с докачкой по Range). Возвращает, до какого байта дошли."""
         size = path.stat().st_size
         start, end = 0, size - 1
         m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
@@ -4405,16 +4432,20 @@ class _ShareHandler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
         if head:
-            return
+            return 0
         with open(path, "rb") as fh:
             fh.seek(start)
             left = length
-            while left > 0:
-                chunk = fh.read(min(256 * 1024, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+            try:
+                while left > 0:
+                    chunk = fh.read(min(1024 * 1024, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (ConnectionError, TimeoutError):
+                pass
+        return start + (length - left)
 
 
 def share_status() -> dict:
@@ -4439,18 +4470,1013 @@ def share_status() -> dict:
                      for it in items] if active else []}
 
 
-def share_stop() -> dict:
+_transport_lock = threading.Lock()
+_share_prefix = ""
+
+
+def _ensure_share_transport() -> tuple:
+    """Сервер раздачи и туннель — общие для раздачи .ipa и мобильной раздачи.
+    Возвращает (получилось, публичный адрес, ошибка)."""
+    global _share_server, _share_tunnel, _share_prefix
+    with _transport_lock:
+        if _share_server is None:
+            try:
+                _share_server = ThreadingHTTPServer(("127.0.0.1", SHARE_PORT), _ShareHandler)
+            except OSError as e:
+                return False, "", f"порт {SHARE_PORT} занят: {e}"
+            _share_server.daemon_threads = True
+            threading.Thread(target=_share_server.serve_forever, daemon=True).start()
+        if _share_tunnel is None or _share_tunnel.poll() is not None:
+            tunnel, prefix, err = _start_tunnel(_share_prefix)
+            if tunnel is None:
+                if "Permission denied" in err and _share_mode == "key":
+                    # Сервер не принял ключ — значит доступ отозвали или не дали.
+                    if _refresh_share_request() != "approved":
+                        return False, "", ("доступ к раздаче с этого компьютера отозван. "
+                                           "Можно запросить снова.")
+                remember_error("раздача по ссылке", err or "туннель не поднялся")
+                return False, "", err or "сервер не ответил"
+            _share_tunnel, _share_prefix = tunnel, prefix
+        return True, _share_prefix, ""
+
+
+def _release_share_transport() -> None:
+    """Туннель гасим, только когда не раздаётся ни .ipa, ни мобильная."""
     global _share_tunnel
     with _share_lock:
-        _share.update(token=None, items=[], folder="", started=0, prefix="")
-    tunnel, _share_tunnel = _share_tunnel, None
+        folder_active = bool(_share["token"])
+    if folder_active or mobile_active():
+        return
+    with _transport_lock:
+        tunnel, _share_tunnel = _share_tunnel, None
     if tunnel is not None and tunnel.poll() is None:
         tunnel.terminate()
         try:
             tunnel.wait(timeout=5)
         except Exception:
             tunnel.kill()
+
+
+def share_stop() -> dict:
+    with _share_lock:
+        _share.update(token=None, items=[], folder="", started=0, prefix="")
+    _release_share_transport()
     return {"ok": True, "active": False}
+
+
+# ---------------------------------------------------------------------------
+# Мобильная раздача: клиент открывает ссылку в Safari на своём iPhone, сам
+# входит в свой Apple ID (пароль и код шифруются в Safari ключом этой машины),
+# находит в базе SideKit удалённое из App Store приложение и ставит его по
+# ссылке itms-services. Вход, лицензию и скачивание делает движок
+# sidekit-pilot (ipatool 2.8.1 с эмуляцией Apple) здесь, на этой машине.
+# Наружу всё идёт тем же туннелем, что и раздача .ipa по ссылке: /m/ рядом.
+# Пароль не пишется на диск и в журналы; сохраняется только «паспорт
+# устройства» Apple (не связан с аккаунтом) — с ним повторные входы быстрее.
+# ---------------------------------------------------------------------------
+MOBILE_DIR = LOCK_DIR / "mobile"
+MOBILE_MAX_JOBS = 3                      # одновременно входящих клиентов
+MOBILE_SIGNIN_LIMIT = 12 * 60            # от входа до готового файла
+MOBILE_IDLE_LIMIT = 20 * 60              # вошёл и ничего не делает
+MOBILE_PACKAGE_LIFETIME = 45 * 60        # готовый файл ждёт установки
+PILOT_SHA = {
+    # отпечатки распакованных движков (сборка из ~/sidekit-src/ipatool)
+    "sidekit-pilot-darwin": "0b8c15d3c8b39095c7a2c72b69d318d8d8dc6338ca7fff61e35a9013dccc327d",
+    "sidekit-pilot-windows-amd64.exe": "41b4458437ca310ae31a6a084f7db731fc10bfe6a297c22a633a2df59d342552",
+    "sidekit-pilot-windows-arm64.exe": "8c6f6525cda963629c89e4839d4149a2e9ee5af812f3c54dee9fff6166254a9f",
+}
+
+
+def _pilot_asset() -> str:
+    if IS_WINDOWS:
+        arm = "ARM64" in (os.environ.get("PROCESSOR_ARCHITECTURE", "") +
+                          os.environ.get("PROCESSOR_ARCHITEW6432", "")).upper()
+        return "sidekit-pilot-windows-" + ("arm64" if arm else "amd64") + ".exe"
+    return "sidekit-pilot-darwin"
+
+
+_pilot_lock = threading.Lock()
+
+
+def ensure_pilot() -> Path | None:
+    """Движок мобильной раздачи: из комплекта программы или докачанный с
+    зеркала (VPS, затем GitHub) со сверкой отпечатка — как рабочий ipatool."""
+    name = _pilot_asset()
+    bundled = BIN_DIR / name
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return bundled
+    want = PILOT_SHA.get(name, "")
+    dst = USER_BIN_DIR / name
+    import hashlib, gzip
+    with _pilot_lock:
+        if dst.is_file() and want:
+            try:
+                if hashlib.sha256(dst.read_bytes()).hexdigest() == want:
+                    return dst
+            except Exception:
+                pass
+        if not want:
+            return None
+        last_err = ""
+        for url in (GUARD_URL + "/bin/" + name + ".gz", UPDATE_BASE + name + ".gz"):
+            try:
+                data = gzip.decompress(_fetch(url, timeout=600))
+                if hashlib.sha256(data).hexdigest() != want:
+                    last_err = "отпечаток не совпал (" + url.split("//", 1)[-1][:40] + ")"
+                    continue
+                USER_BIN_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_name(dst.name + ".part")
+                tmp.write_bytes(data)
+                if not IS_WINDOWS:
+                    os.chmod(tmp, 0o755)
+                tmp.replace(dst)
+                return dst
+            except Exception as e:
+                last_err = str(e)[:120]
+        remember_error("мобильная раздача: докачка движка", last_err or "нет источника")
+        return None
+
+
+def _mobile_log(text: str) -> None:
+    """Журнал без личных данных: этапы, время, исходы. Для отчёта и отладки."""
+    try:
+        MOBILE_DIR.mkdir(parents=True, exist_ok=True)
+        log = MOBILE_DIR / "mobile.log"
+        if log.exists() and log.stat().st_size > 512 * 1024:
+            log.replace(MOBILE_DIR / "mobile.old.log")
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%d.%m %H:%M:%S ") + text + "\n")
+    except Exception:
+        pass
+
+
+class _MobileJob:
+    def __init__(self, owner: str):
+        import uuid
+        self.id = str(uuid.uuid4())
+        self.owner = owner
+        self.folder = Path(tempfile.mkdtemp(prefix="job-", dir=str(MOBILE_DIR / "jobs")))
+        self.proc = None
+        self.state = "starting"
+        self.stage = ""
+        self.notice = ""
+        self.checked = self.total = 0
+        self.selected = None                 # приложение, которое качаем сейчас
+        self.packages = []                   # готовые файлы этой сессии
+        self.pilot_waiting = False           # движок ждёт следующий выбор
+        self.closed = False
+        self.started = time.monotonic()
+        self.touched = time.monotonic()
+        self.phase_started = time.monotonic()
+        self.lock = threading.Lock()
+
+    def send(self, obj: dict) -> bool:
+        try:
+            self.proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+            return True
+        except Exception:
+            return False
+
+    def kill(self):
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+        except Exception:
+            pass
+
+    def dispose(self):
+        self.kill()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+_mobile = {"invite": None, "session_key": None, "rsa": None, "public_key": None,
+           "prep": "pending", "started": 0.0}
+_mobile_jobs: dict = {}
+_mobile_lock = threading.Lock()
+
+_MOBILE_STAGE = re.compile(r"^SideKit login stage (machine-identity|authentication-bag|machine-proof|"
+                           r"account-authentication|store-provisioning-(?:key|request|proof)) at")
+_MOBILE_FAIL = {"input": "проверьте данные входа", "login": "Apple не подтвердила вход",
+                "setup": "движок не завершил работу", "license": "Apple не подтвердила лицензию",
+                "package": "Apple не выдала файл", "catalog-error": "не удалось проверить в App Store",
+                "timeout": "истекло время"}
+
+
+def mobile_active() -> bool:
+    return bool(_mobile["invite"])
+
+
+def _mobile_hash(token: str) -> str:
+    import hashlib
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _mobile_seal(nonce: str) -> str:
+    import hmac, hashlib
+    return nonce + hmac.new(_mobile["session_key"], nonce.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _mobile_session_ok(token: str) -> bool:
+    import hmac
+    return (bool(_mobile["session_key"]) and isinstance(token, str)
+            and re.fullmatch(r"[a-f0-9]{64}", token or "") is not None
+            and hmac.compare_digest(token, _mobile_seal(token[:32])))
+
+
+def _mobile_make_key() -> None:
+    """Ключ для шифрования пароля в Safari. Нет библиотеки cryptography —
+    Safari шлёт данные как есть, их защищает только HTTPS."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+        import base64
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        der = key.public_key().public_bytes(serialization.Encoding.DER,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+        _mobile["rsa"], _mobile["public_key"] = key, base64.b64encode(der).decode()
+    except Exception:
+        _mobile["rsa"], _mobile["public_key"] = None, None
+
+
+def _mobile_open(body, token: str, operation: str):
+    """Расшифровывает вход/код из Safari (RSA-OAEP + AES-GCM, как в WebCrypto)."""
+    if _mobile["rsa"] is None:
+        return body if isinstance(body, dict) else None
+    try:
+        import base64
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        wrapped = base64.b64decode(body["wrappedKey"])
+        nonce = base64.b64decode(body["nonce"])
+        data = base64.b64decode(body["ciphertext"])
+        if len(data) > 10000 or len(nonce) != 12:
+            return None
+        secret = _mobile["rsa"].decrypt(wrapped, padding.OAEP(
+            mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        plain = AESGCM(secret).decrypt(nonce, data, (token + "\n" + operation).encode())
+        return json.loads(plain.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _mobile_prepare() -> None:
+    """Прогрев движка (общедоступные файлы Apple, эмулятор) без аккаунта."""
+    exe = ensure_pilot()
+    if exe is None:
+        _mobile["prep"] = "failed"
+        return
+    try:
+        r = subprocess.run([str(exe), "--prepare"], env=_pilot_env(MOBILE_DIR), capture_output=True,
+                           timeout=9 * 60, **NO_CONSOLE)
+        _mobile["prep"] = "ready" if r.returncode == 0 else "failed"
+    except Exception as e:
+        _mobile["prep"] = "failed"
+        remember_error("мобильная раздача: прогрев", str(e)[:200])
+    _mobile_log("прогрев: " + _mobile["prep"])
+
+
+def _pilot_env(tmp: Path) -> dict:
+    env = dict(os.environ)
+    for k in list(env):
+        if k.upper().startswith(("SIDEKIT_", "PYTHON")):
+            env.pop(k, None)
+    env.update({"TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp), "GOMEMLIMIT": "400MiB",
+                "SIDEKIT_STATE_FILE": str(MOBILE_DIR / "machine-state.json"),
+                "SIDEKIT_TIMINGS": str(MOBILE_DIR / "timings.log")})
+    return env
+
+
+def mobile_share_start() -> dict:
+    """Кнопка «Раздать удалённые приложения»: поднимает туннель, готовит
+    движок и выдаёт ссылку, проверенную снаружи."""
+    import secrets
+    if not share_available():
+        return {"ok": False, "error": "У этого компьютера нет доступа к раздаче по ссылке. "
+                "Нажмите «📤 Раздача по ссылке» → «Запросить доступ»."}
+    if ensure_pilot() is None:
+        return {"ok": False, "error": "Не удалось скачать движок мобильной раздачи. "
+                "Проверьте интернет и попробуйте снова."}
+    ok, prefix, err = _ensure_share_transport()
+    if not ok:
+        return {"ok": False, "error": "Не удалось включить раздачу: " + err}
+    with _mobile_lock:
+        if not _mobile["invite"]:
+            (MOBILE_DIR / "jobs").mkdir(parents=True, exist_ok=True)
+            for old in (MOBILE_DIR / "jobs").iterdir():          # хвосты прошлого запуска
+                shutil.rmtree(old, ignore_errors=True)
+            _mobile_make_key()
+            _mobile.update(invite=secrets.token_hex(32), session_key=secrets.token_bytes(32),
+                           started=time.time())
+            if _mobile["prep"] != "ready":
+                _mobile["prep"] = "preparing"
+                threading.Thread(target=_mobile_prepare, daemon=True).start()
+            threading.Thread(target=_mobile_reaper, daemon=True).start()
+            _mobile_log("раздача включена, " + prefix)
+        invite = _mobile["invite"]
+    base = prefix + "/m/"
+    err = ""
+    for _ in range(10):                  # проверяем всю цепочку снаружи
+        try:
+            if b"sidekit-mobile" in _fetch(base, timeout=6):
+                return {"ok": True, "link": base + "#share=" + invite, "encrypted": bool(_mobile["rsa"])}
+        except Exception as e:
+            err = str(e)[:200]
+        time.sleep(1)
+    mobile_share_stop()
+    remember_error("мобильная раздача", err or "страница не открылась снаружи")
+    return {"ok": False, "error": "Ссылка не открылась снаружи: " + (err or "сервер не ответил")}
+
+
+def mobile_share_stop() -> dict:
+    with _mobile_lock:
+        _mobile.update(invite=None, session_key=None, rsa=None, public_key=None)
+        jobs = list(_mobile_jobs.values())
+        _mobile_jobs.clear()
+    for job in jobs:
+        job.dispose()
+    _release_share_transport()
+    _mobile_log("раздача выключена")
+    return {"ok": True}
+
+
+def mobile_share_status() -> dict:
+    with _mobile_lock:
+        jobs = list(_mobile_jobs.values())
+    return {"ok": True, "active": mobile_active(), "prep": _mobile["prep"],
+            "clients": len([j for j in jobs if not j.closed]),
+            "ready": sum(len(j.packages) for j in jobs)}
+
+
+def _mobile_reaper() -> None:
+    """Снимает брошенные входы и просроченные файлы."""
+    while mobile_active():
+        time.sleep(20)
+        if _share_tunnel is None or _share_tunnel.poll() is not None:
+            ok, _, err = _ensure_share_transport()       # связь моргнула — поднимаем туннель
+            _mobile_log("туннель переподнят" if ok else "туннель не поднялся: " + err[:120])
+        now = time.monotonic()
+        with _mobile_lock:
+            jobs = list(_mobile_jobs.values())
+        for job in jobs:
+            with job.lock:
+                busy = job.state in ("starting", "code", "catalog", "download", "transfer")
+                limit = (MOBILE_SIGNIN_LIMIT if busy else
+                         MOBILE_PACKAGE_LIFETIME if job.packages else MOBILE_IDLE_LIMIT)
+                expired = now - (job.phase_started if busy else job.touched) > limit
+                if expired and not job.closed and busy:
+                    job.state = "timeout"
+                    _mobile_log(f"{job.id[:8]} истекло время на этапе")
+                    job.kill()
+                    job.touched = now
+                    continue
+                gone = expired and (job.closed or not busy)
+            if gone:
+                with _mobile_lock:
+                    _mobile_jobs.pop(job.id, None)
+                job.dispose()
+
+
+def _mobile_watch(job: _MobileJob) -> None:
+    """Читает ответы движка (по строке JSON) и ведёт состояние сессии."""
+    def stages():
+        for raw in job.proc.stderr:
+            m = _MOBILE_STAGE.match(raw.decode("utf-8", "replace"))
+            if m:
+                with job.lock:
+                    if job.state == "starting":
+                        job.stage = m.group(1)
+    threading.Thread(target=stages, daemon=True).start()
+    for raw in job.proc.stdout:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith('{"state":') or len(line) > 512000:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        st = msg.get("state")
+        with job.lock:
+            if job.state in ("timeout", "cancelled"):
+                continue
+            took = time.monotonic() - job.phase_started
+            if st == "code":
+                _mobile_log(f"{job.id[:8]} код запрошен через {took:.1f} с")
+                job.state, job.phase_started = "code", time.monotonic()
+            elif st == "browse":
+                if job.state in ("starting", "code"):
+                    _mobile_log(f"{job.id[:8]} вход выполнен через {took:.1f} с")
+                elif job.selected:
+                    _mobile_log(f"{job.id[:8]} отказ «{job.selected['name']}»: {msg.get('notice') or '?'} "
+                                f"через {took:.1f} с")
+                    if msg.get("notice") in _MOBILE_FAIL:
+                        remember_error("мобильная раздача", f"«{job.selected['name']}» "
+                                       f"({job.selected['id']}): " + _MOBILE_FAIL[msg['notice']])
+                job.pilot_waiting = True
+                job.notice = msg.get("notice") or ""
+                job.selected = None
+                if job.state != "ready":         # готовый файл остаётся на экране
+                    job.state = "browse"
+                job.touched = job.phase_started = time.monotonic()
+            elif st == "ready":
+                f = Path(str(msg.get("file") or ""))
+                ver, bundle = str(msg.get("version") or ""), str(msg.get("bundle") or "")
+                if (job.selected and f.is_file() and f.parent == job.folder
+                        and re.fullmatch(r"[0-9A-Za-z._-]{1,60}", ver)
+                        and re.fullmatch(r"[A-Za-z0-9.-]{1,255}", bundle)):
+                    job.packages.append({"file": f, "size": f.stat().st_size, "version": ver,
+                                         "bundle": bundle, "name": job.selected["name"],
+                                         "served": 0, "manifest": False})
+                    job.state = "ready"
+                    _mobile_log(f"{job.id[:8]} готово «{job.selected['name']}» "
+                                f"{f.stat().st_size / 1e6:.0f} МБ за {took:.1f} с")
+                    job.selected = None
+                else:
+                    job.state = "package"
+            elif st == "catalog":
+                job.state = "catalog"
+                job.checked, job.total = int(msg.get("checked") or 0), int(msg.get("total") or 0)
+            elif st in ("download", "transfer"):
+                job.state = st
+            elif st in _MOBILE_FAIL:
+                job.state = st
+    job.proc.wait()
+    with job.lock:
+        job.closed = True
+        job.pilot_waiting = False
+        if job.state in ("starting", "code", "catalog", "download", "transfer", "browse"):
+            job.state = "setup" if job.proc.returncode else "ended"
+        if job.state in _MOBILE_FAIL:
+            _mobile_log(f"{job.id[:8]} завершено: {job.state}")
+            if job.state not in ("input",):
+                remember_error("мобильная раздача", _MOBILE_FAIL[job.state])
+        job.touched = time.monotonic()
+
+
+# Удалённые из App Store приложения, которых может не быть в общей базе,
+# и как их называют люди (в базе Т-Банк записан как «Tinkoff»).
+MOBILE_EXTRA_APPS = {
+    "ru.sberbank.onlineiphone": {"item_id": 492224193, "name": "Сбербанк Онлайн"},
+}
+MOBILE_ALIASES = {
+    "ru.sberbank.onlineiphone": ("сбер", "сбербанк", "sber", "sberbank"),
+    "ru.tcsbank.mobileclient": ("т-банк", "т банк", "тбанк", "тинькофф", "тинькоф", "тиньков",
+                                "tinkoff", "t-bank", "tbank"),
+    "com.alfabank.app": ("альфа", "альфабанк", "alfa"),
+    "ru.raiffeisenbank.rconnect": ("райф", "райффайзен", "райфайзен", "raiffeisen"),
+    "ru.letobank.Prometheus": ("почта банк", "почтабанк"),
+    "ru.otpbank.mobile": ("отп", "otp"),
+    "ru.bankuralsib.mb.iphone": ("уралсиб", "uralsib"),
+}
+
+
+def _mobile_catalog() -> list:
+    try:
+        known = dict(load_known_apps())
+    except Exception:
+        known = {}
+    for bundle, info in MOBILE_EXTRA_APPS.items():
+        known.setdefault(bundle, info)
+    out = []
+    for bundle, info in known.items():
+        try:
+            item = int(info.get("item_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if item > 0 and re.fullmatch(r"[A-Za-z0-9.\-]{1,255}", bundle or ""):
+            out.append({"id": item, "bundle": bundle, "name": str(info.get("name") or bundle)[:120]})
+    return out
+
+
+def _mobile_norm(s: str) -> str:
+    return s.lower().replace("ё", "е").strip()
+
+
+def _mobile_search(query: str) -> list:
+    q = _mobile_norm(query)
+    if len(q) < 2:
+        return []
+    words = q.split()
+    hits = []
+    for app in _mobile_catalog():
+        name = _mobile_norm(app["name"])
+        hay = name + " " + app["bundle"].lower()
+        alias = any(a.startswith(q) or q.startswith(a)
+                    for a in MOBILE_ALIASES.get(app["bundle"], ()))
+        pri = (4 if alias or str(app["id"]) == q or name == q else 2 if name.startswith(q)
+               else 1 if all(w in hay for w in words) else 0)
+        if pri:
+            hits.append((pri, app))
+    hits.sort(key=lambda h: (-h[0], h[1]["name"]))
+    return [{"id": a["id"], "name": a["name"], "icon": (ICONS_DIR / (a["bundle"] + ".png")).is_file()}
+            for _, a in hits[:15]]
+
+
+def _mobile_manifest(job: _MobileJob, n: int, base: str) -> str:
+    from xml.sax.saxutils import escape
+    p = job.packages[n]
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict><key>items</key><array><dict>'
+            '<key>assets</key><array><dict><key>kind</key><string>software-package</string>'
+            f'<key>url</key><string>{escape(base)}/api/install/{job.id}/{n}/app.ipa</string></dict></array>'
+            '<key>metadata</key><dict>'
+            f'<key>bundle-identifier</key><string>{escape(p["bundle"])}</string>'
+            f'<key>bundle-version</key><string>{escape(p["version"])}</string>'
+            '<key>kind</key><string>software</string>'
+            f'<key>title</key><string>{escape(p["name"])}</string>'
+            '</dict></dict></array></dict></plist>')
+
+
+def _mobile_job_view(job: _MobileJob, base: str) -> dict:
+    with job.lock:
+        job.touched = time.monotonic()
+        out = {"state": job.state, "more": job.pilot_waiting and not job.closed}
+        if job.state == "starting" and job.stage:
+            out["stage"] = job.stage
+        if job.state == "browse" and job.notice:
+            out["notice"] = job.notice
+        if job.state == "catalog":
+            out.update(checked=job.checked, total=job.total)
+        out["packages"] = [{"name": p["name"], "size": p["size"], "served": p["served"],
+                            "manifest": p["manifest"],
+                            "install": "itms-services://?action=download-manifest&url="
+                                       + f"{base}/api/install/{job.id}/{i}/manifest.plist"}
+                           for i, p in enumerate(job.packages)]
+        return out
+
+
+class _MobileRoutes:
+    """Обработка /m/... внутри сервера раздачи (_ShareHandler)."""
+
+    def __init__(self, handler, prefix: str):
+        self.h = handler
+        self.base = prefix + "/m"
+
+    def json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        h = self.h
+        h.send_response(code)
+        h.send_header("Content-Type", "application/json; charset=utf-8")
+        h.send_header("Content-Length", str(len(body)))
+        h.send_header("Cache-Control", "no-store")
+        h.end_headers()
+        h.wfile.write(body)
+
+    def status(self, code):
+        h = self.h
+        h.send_response(code)
+        h.send_header("Content-Length", "0")
+        h.send_header("Cache-Control", "no-store")
+        h.end_headers()
+
+    def body(self):
+        try:
+            n = int(self.h.headers.get("Content-Length") or 0)
+            if n > 12 * 1024:
+                return None
+            return json.loads(self.h.rfile.read(n).decode("utf-8")) if n else {}
+        except Exception:
+            return None
+
+    def own_job(self, jid, token):
+        with _mobile_lock:
+            job = _mobile_jobs.get(jid)
+        return job if job and job.owner == _mobile_hash(token) else None
+
+    def handle(self, method: str, parts: list, head: bool = False):
+        h = self.h
+        if not mobile_active():
+            return h._plain(404, "Раздача выключена или ссылка устарела.", head=head)
+        if parts in ([], ["index.html"]):
+            return h._plain(200, MOBILE_PAGE, "text/html; charset=utf-8", head)
+        if parts == ["app.js"]:
+            return h._plain(200, MOBILE_JS, "text/javascript; charset=utf-8", head)
+        if parts == ["app.css"]:
+            return h._plain(200, MOBILE_CSS, "text/css; charset=utf-8", head)
+        if not parts or parts[0] != "api":
+            return self.status(404)
+        api = parts[1:]
+        # Установка: iOS приходит без токена, по номеру сессии (UUID).
+        if len(api) == 4 and api[0] == "install" and method in ("GET", "HEAD"):
+            with _mobile_lock:
+                job = _mobile_jobs.get(api[1])
+            n = int(api[2]) if api[2].isdigit() else -1
+            if not job or not 0 <= n < len(job.packages):
+                return self.status(404)
+            if api[3] == "manifest.plist":
+                with job.lock:
+                    job.packages[n]["manifest"] = True
+                    job.touched = time.monotonic()
+                return h._plain(200, _mobile_manifest(job, n, self.base), "text/xml; charset=utf-8", head)
+            if api[3] == "app.ipa":
+                pkg = job.packages[n]
+                sent = h._send_file(pkg["file"], head)
+                with job.lock:
+                    pkg["served"] = max(pkg["served"], sent or 0)
+                    job.touched = time.monotonic()
+                return None
+            return self.status(404)
+        if len(api) == 2 and api[0] == "icon" and api[1].isdigit():
+            app = next((a for a in _mobile_catalog() if str(a["id"]) == api[1]), None)
+            icon = ICONS_DIR / (app["bundle"] + ".png") if app else None
+            if icon and icon.is_file():
+                return h._plain_bytes(200, icon.read_bytes(), "image/png", head)
+            return self.status(404)
+        if api == ["activate"] and method == "POST":
+            import hmac, secrets
+            body = self.body() or {}
+            invite = body.get("invite") if isinstance(body.get("invite"), str) else ""
+            if not hmac.compare_digest(invite, _mobile["invite"] or "-"):
+                return self.status(401)
+            return self.json({"token": _mobile_seal(secrets.token_hex(16))})
+        token = h.headers.get("X-Access-Token") or ""
+        if not _mobile_session_ok(token):
+            return self.status(401)
+        if api == ["access"]:
+            return self.status(204)
+        if api == ["credentials"]:
+            return self.json({"publicKey": _mobile["public_key"]}) if _mobile["public_key"] else self.status(404)
+        if api == ["search"]:
+            from urllib.parse import urlparse, parse_qs
+            q = (parse_qs(urlparse(h.path).query).get("q") or [""])[0][:100]
+            return self.json(_mobile_search(q))
+        if api == ["start"] and method == "POST":
+            creds = _mobile_open(self.body(), token, "/start") or {}
+            email, password = creds.get("email"), creds.get("password")
+            if not (isinstance(email, str) and 3 <= len(email) <= 254
+                    and isinstance(password, str) and 0 < len(password) <= 1024):
+                return self.status(400)
+            if _mobile["prep"] != "ready":
+                return self.status(503)
+            with _mobile_lock:
+                busy = [j for j in _mobile_jobs.values() if not j.closed]
+                if len(busy) >= MOBILE_MAX_JOBS:
+                    return self.status(409)
+                job = _MobileJob(_mobile_hash(token))
+                _mobile_jobs[job.id] = job
+            exe = ensure_pilot()
+            try:
+                job.proc = subprocess.Popen([str(exe), str(job.folder / "app.ipa")],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, env=_pilot_env(job.folder),
+                                            **NO_CONSOLE)
+            except Exception as e:
+                job.state, job.closed = "setup", True
+                remember_error("мобильная раздача: запуск движка", str(e)[:200])
+                return self.json({"id": job.id}, 202)
+            threading.Thread(target=_mobile_watch, args=(job,), daemon=True).start()
+            job.send({"email": email, "password": password, "browse": True})
+            creds.clear()
+            _mobile_log(f"{job.id[:8]} вход начат")
+            return self.json({"id": job.id}, 202)
+        if not api:
+            return self.status(404)
+        job = self.own_job(api[0], token)
+        if not job:
+            return self.status(404)
+        if len(api) == 1 and method == "GET":
+            return self.json(_mobile_job_view(job, self.base))
+        if len(api) == 1 and method == "DELETE":
+            with _mobile_lock:
+                _mobile_jobs.pop(job.id, None)
+            with job.lock:
+                job.state = "cancelled"
+            job.dispose()
+            _mobile_log(f"{job.id[:8]} клиент вышел")
+            return self.status(204)
+        if api[1:] == ["code"] and method == "POST":
+            code = (_mobile_open(self.body(), token, "/" + job.id + "/code") or {}).get("code")
+            if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code):
+                return self.status(400)
+            with job.lock:
+                if job.state != "code" or job.closed:
+                    return self.status(409)
+                job.state, job.stage, job.phase_started = "starting", "", time.monotonic()
+            job.send({"code": code})
+            return self.status(204)
+        if api[1:] == ["select"] and method == "POST":
+            body = self.body() or {}
+            app = next((a for a in _mobile_catalog() if a["id"] == body.get("appId")), None)
+            if not app:
+                return self.status(400)
+            with job.lock:
+                if job.state != "browse" or job.closed or not job.pilot_waiting:
+                    return self.status(409)
+                job.selected, job.state, job.notice = app, "catalog", ""
+                job.pilot_waiting = False
+                job.phase_started = time.monotonic()
+            job.send({"app": {"trackId": app["id"], "bundleId": app["bundle"], "trackName": app["name"]}})
+            _mobile_log(f"{job.id[:8]} выбрано «{app['name']}» ({app['id']})")
+            return self.status(204)
+        if api[1:] == ["more"] and method == "POST":
+            with job.lock:
+                if job.state != "ready" or not job.pilot_waiting:
+                    return self.status(409)
+                job.state, job.notice = "browse", ""
+            return self.status(204)
+        return self.status(404)
+
+
+MOBILE_PAGE = r"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
+<title>SideKit — восстановление приложений</title>
+<link rel="stylesheet" href="./app.css"><script src="./app.js" defer></script>
+</head><body><main>
+<h1>Восстановление приложений</h1>
+<p id="lead">Приложения, которые вы раньше скачивали, но их убрали из App Store (банки и другие).</p>
+<form id="login" autocomplete="off" hidden>
+  <p id="privacy">Пароль и код шифруются на этом iPhone и не сохраняются.</p>
+  <label>Apple ID (почта или телефон)<input name="email" type="text" autocapitalize="none" spellcheck="false" maxlength="254" required></label>
+  <label>Пароль Apple ID<input name="password" type="password" maxlength="1024" required></label>
+  <button>Войти</button>
+</form>
+<form id="challenge" hidden>
+  <label>Код подтверждения Apple<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+  <button>Подтвердить</button>
+</form>
+<section id="search" hidden>
+  <label>Какое приложение вернуть?<input id="query" type="search" placeholder="Например, Сбер" maxlength="100"></label>
+  <p id="search-state" role="status"></p>
+  <ul id="results"></ul>
+</section>
+<p id="chosen" hidden></p>
+<p id="status" role="status">Открываем…</p>
+<div id="progress" hidden><div id="bar"></div></div>
+<p id="connection" role="status" hidden></p>
+<button id="retry" type="button" hidden>Проверить сейчас</button>
+<ul id="packages"></ul>
+<p id="delivery"></p>
+<button id="more" type="button" hidden>Вернуть ещё одно приложение</button>
+<button id="cancel" type="button" hidden>Выйти</button>
+<!-- sidekit-mobile -->
+</main></body></html>
+"""
+
+MOBILE_CSS = r""":root{color-scheme:light dark;font:16px/1.5 -apple-system,system-ui,sans-serif;--surface:#fff;--ink:#17213a;--muted:#51607b;--line:#c9d4e5;--accent:#145acb;--ok:#1d8a4e}
+@media (prefers-color-scheme:dark){:root{--surface:#172035;--ink:#f0f3f8;--muted:#c1cce0;--line:#526484;--accent:#2874e7;--ok:#37b36d}}
+body{margin:0;background:var(--surface);color:var(--ink)}
+main{width:min(100% - 2rem,32rem);margin:clamp(1.2rem,6vw,3rem) auto}
+h1{margin:0 0 .5rem;font-size:clamp(1.6rem,6vw,2.3rem);line-height:1.15}
+p{margin:.7rem 0;overflow-wrap:anywhere}#lead,#privacy,#search-state,#delivery{color:var(--muted)}
+form{margin-top:1.2rem;display:grid;gap:.9rem}
+label{display:grid;gap:.35rem;font-weight:600}
+input,button,.install{box-sizing:border-box;border-radius:.7rem;font:inherit}
+input{width:100%;padding:.7rem;background:var(--surface);color:var(--ink);border:1px solid var(--line)}
+button,.install{display:block;width:100%;padding:.75rem 1rem;min-height:48px;color:#fff;background:var(--accent);border:1px solid transparent;cursor:pointer;font-weight:600;text-decoration:none;text-align:center;margin:.6rem 0}
+#cancel,#retry{background:var(--surface);color:var(--ink);border-color:var(--line)}
+.install.done{background:var(--ok)}
+ul{list-style:none;padding:0;margin:.4rem 0}
+#results button{display:flex;gap:.75rem;align-items:center;text-align:left;margin:.45rem 0}
+#results img{width:40px;height:40px;object-fit:contain;border-radius:.55rem;flex:none}
+#packages small{display:block;font-weight:400;opacity:.85;font-size:.85rem}
+#chosen{font-weight:650}
+#progress{height:6px;border-radius:3px;background:var(--line);overflow:hidden}
+#bar{height:100%;width:30%;background:var(--accent);animation:slide 1.4s ease-in-out infinite}
+@keyframes slide{0%{margin-left:-30%}100%{margin-left:100%}}
+[hidden]{display:none!important}
+"""
+
+MOBILE_JS = r"""'use strict';
+const $ = s => document.querySelector(s);
+const login = $('#login'), challenge = $('#challenge'), search = $('#search'), query = $('#query');
+const results = $('#results'), searchState = $('#search-state'), chosen = $('#chosen');
+const status = $('#status'), progress = $('#progress'), connection = $('#connection'), retry = $('#retry');
+const packages = $('#packages'), delivery = $('#delivery'), more = $('#more'), cancel = $('#cancel');
+const api = './api';
+const enc = new TextEncoder();
+const stages = {
+  'machine-identity': 'Готовим вход…', 'authentication-bag': 'Связываемся с Apple…',
+  'machine-proof': 'Готовим проверку устройства…', 'account-authentication': 'Apple проверяет вход…',
+  'store-provisioning-key': 'Подключаемся к App Store…', 'store-provisioning-request': 'Apple подтверждает устройство…',
+  'store-provisioning-proof': 'Завершаем подключение…',
+};
+const texts = {
+  starting: 'Входим в Apple ID…', code: 'Apple прислала код подтверждения на ваши устройства. Введите его.',
+  browse: '', catalog: 'Проверяем приложение в App Store…',
+  download: 'Проверяем покупку и скачиваем приложение с Apple…', transfer: 'Покупка подтверждена, скачиваем…',
+  ready: '', listed: 'Это приложение есть в App Store — установите его оттуда.',
+  'catalog-error': 'Не удалось проверить приложение в App Store, попробуйте ещё раз.',
+  license: 'Этот Apple ID не скачивал это приложение раньше — вернуть его нельзя.',
+  package: 'Apple не выдала файл этого приложения. Попробуйте ещё раз.',
+  input: 'Проверьте Apple ID и пароль.', login: 'Apple не приняла вход. Проверьте пароль или код и войдите снова.',
+  setup: 'Не получилось, попробуйте войти ещё раз.', timeout: 'Слишком долго ждали — войдите снова.',
+  ended: 'Сессия завершена — войдите снова.', cancelled: '',
+};
+const waiting = ['starting', 'catalog', 'download', 'transfer'];
+const alive = ['starting', 'code', 'browse', 'catalog', 'download', 'transfer', 'ready'];
+const invite = new URLSearchParams(location.hash.slice(1)).get('share');
+let token = sessionStorage.getItem('sk-token'), job = sessionStorage.getItem('sk-job');
+let macKey, timer, fails = 0, seq = 0, busy = false, pressedAt = 0, lastCount = 0;
+
+async function call(path, method = 'GET', body) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 12000);
+  try {
+    const r = await fetch(api + path, { method, cache: 'no-store', credentials: 'omit', redirect: 'error', signal: ctl.signal,
+      headers: { 'X-Access-Token': token || '', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+    if (!r.ok) throw new Error(String(r.status));
+    return r.status === 204 ? undefined : await r.json();
+  } catch (e) {
+    if (ctl.signal.aborted) throw new Error('timeout');
+    if (e instanceof TypeError) throw new Error('network');
+    throw e;
+  } finally { clearTimeout(t); }
+}
+
+async function key() {
+  if (macKey !== undefined) return macKey;
+  try {
+    const { publicKey } = await call('/credentials');
+    const raw = Uint8Array.from(atob(publicKey), c => c.charCodeAt(0));
+    macKey = await crypto.subtle.importKey('spki', raw, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['wrapKey']);
+  } catch (e) {
+    if (e.message !== '404') throw e;
+    macKey = null;
+  }
+  return macKey;
+}
+
+async function secret(path, values) {
+  const k = await key();
+  if (!k) return call(path, 'POST', values);
+  const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const [w, c] = await Promise.all([crypto.subtle.wrapKey('raw', aes, k, 'RSA-OAEP'),
+    crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(token + '\n' + path) }, aes, enc.encode(JSON.stringify(values)))]);
+  const b64 = d => btoa(String.fromCharCode(...new Uint8Array(d)));
+  return call(path, 'POST', { wrappedKey: b64(w), nonce: b64(iv), ciphertext: b64(c) });
+}
+
+function net(e) {
+  const m = e && e.message;
+  connection.textContent = navigator.onLine === false ? 'Нет интернета на iPhone. Продолжим, когда он появится.'
+    : /^\d{3}$/.test(m || '') ? `SideKit ответил ошибкой ${m}. Пробуем ещё раз…` : 'Нет связи с SideKit. Пробуем ещё раз…';
+  connection.hidden = retry.hidden = false;
+}
+function netOk() { fails = 0; connection.hidden = retry.hidden = true; }
+function backoff() { return Math.min(15000, 1000 * 2 ** Math.min(fails++, 4)); }
+function poll(delay) { clearTimeout(timer); timer = setTimeout(refresh, delay); }
+
+function hideAll() {
+  login.hidden = challenge.hidden = search.hidden = chosen.hidden = more.hidden = cancel.hidden = progress.hidden = true;
+}
+
+function showLogin(msg = '') {
+  job = null; sessionStorage.removeItem('sk-job'); clearTimeout(timer);
+  hideAll(); packages.replaceChildren(); delivery.textContent = ''; lastCount = 0;
+  login.hidden = false; status.textContent = msg;
+}
+
+function closed() {
+  token = job = null; sessionStorage.clear(); clearTimeout(timer); hideAll();
+  packages.replaceChildren(); delivery.textContent = '';
+  status.textContent = 'Раздача выключена или ссылка больше не действует. Попросите новую ссылку.';
+}
+
+function renderPackages(list) {
+  if (list.length !== lastCount) {
+    packages.replaceChildren(...list.map((p, i) => {
+      const li = document.createElement('li'), a = document.createElement('a');
+      a.className = 'install'; a.href = p.install; a.dataset.i = i;
+      a.append(document.createTextNode('Установить «' + p.name + '»'));
+      const s = document.createElement('small'); s.textContent = Math.round(p.size / 1e6) + ' МБ'; a.append(s);
+      a.addEventListener('click', () => { pressedAt = Date.now(); delivery.textContent = 'Подтвердите установку в окне iOS.'; poll(1000); });
+      li.append(a); return li;
+    }));
+    lastCount = list.length;
+  }
+  const last = list[list.length - 1];
+  if (!last) { delivery.textContent = ''; return; }
+  list.forEach((p, i) => { const a = packages.children[i]?.firstChild; if (a) a.classList.toggle('done', p.served >= p.size); });
+  const mb = n => Math.round(n / 1e6);
+  delivery.textContent = last.served >= last.size ? 'Файл передан. Приложение появится на экране «Домой» — дождитесь окончания загрузки значка.'
+    : last.served > 0 ? `Передаём: ${mb(last.served)} из ${mb(last.size)} МБ…`
+    : last.manifest ? 'iPhone принял ссылку, ждём начала загрузки…'
+    : pressedAt && Date.now() - pressedAt > 12000 ? 'Если окно iOS не появилось — нажмите «Установить» ещё раз.'
+    : pressedAt ? 'Подтвердите установку в окне iOS.' : 'Готово. Нажмите «Установить», затем подтвердите в окне iOS.';
+}
+
+async function refresh() {
+  if (!job || busy) return;
+  let r;
+  try { r = await call('/' + job); }
+  catch (e) {
+    if (e.message === '401') return closed();
+    if (e.message === '404') return showLogin(lastCount ? 'Время ссылки на файл истекло. Войдите снова.' : 'Сессия истекла. Войдите снова.');
+    net(e); return poll(backoff());
+  }
+  netOk();
+  if (!alive.includes(r.state)) return showLogin(texts[r.state] ?? 'Не получилось. Войдите снова.');
+  hideAll(); cancel.hidden = false;
+  challenge.hidden = r.state !== 'code';
+  progress.hidden = !waiting.includes(r.state);
+  status.textContent = (r.state === 'starting' && stages[r.stage]) || texts[r.state] || '';
+  if (r.state === 'browse') {
+    search.hidden = false;
+    status.textContent = texts[r.notice] || (r.packages.length ? '' : 'Вход выполнен.');
+    if (!query.value) query.focus();
+  } else if (waiting.includes(r.state) && chosen.textContent) chosen.hidden = false;
+  renderPackages(r.packages || []);
+  more.hidden = !(r.state === 'ready' && r.more);
+  poll(r.state === 'starting' ? 800 : r.state === 'browse' || r.state === 'code' ? 4000 : 1500);
+}
+
+async function find(n) {
+  const q = query.value.trim();
+  if (q.length < 2) { results.replaceChildren(); searchState.textContent = ''; return; }
+  try {
+    const list = await call('/search?q=' + encodeURIComponent(q));
+    if (n !== seq) return;
+    searchState.textContent = list.length ? '' : 'Не нашли в базе SideKit. Попробуйте другое название.';
+    results.replaceChildren(...list.map(app => {
+      const li = document.createElement('li'), b = document.createElement('button');
+      b.type = 'button';
+      if (app.icon) { const img = document.createElement('img'); img.src = api + '/icon/' + app.id; img.alt = ''; img.loading = 'lazy'; b.append(img); }
+      b.append(document.createTextNode(app.name));
+      b.addEventListener('click', () => pick(app));
+      li.append(b); return li;
+    }));
+  } catch (e) { if (e.message === '401') closed(); else searchState.textContent = 'Нет связи, повторите поиск.'; }
+}
+query.addEventListener('input', () => { const n = ++seq; clearTimeout(query.t); query.t = setTimeout(() => find(n), 180); });
+
+async function pick(app) {
+  if (busy) return;
+  busy = true; clearTimeout(timer);
+  search.hidden = true; chosen.textContent = app.name; chosen.hidden = false; progress.hidden = false;
+  status.textContent = texts.catalog; pressedAt = 0;
+  try { await call('/' + job + '/select', 'POST', { appId: app.id }); }
+  catch (e) { if (e.message === '401') { busy = false; return closed(); } }
+  busy = false; query.value = ''; results.replaceChildren(); refresh();
+}
+
+more.addEventListener('click', async () => {
+  try { await call('/' + job + '/more', 'POST'); } catch (e) { if (e.message === '401') return closed(); }
+  chosen.textContent = ''; refresh();
+});
+
+login.addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const values = Object.fromEntries(new FormData(login));
+  hideAll(); progress.hidden = false; status.textContent = texts.starting;
+  try {
+    const r = await secret('/start', values);
+    login.reset(); job = r.id; sessionStorage.setItem('sk-job', job); refresh();
+  } catch (e) {
+    if (e.message === '401') return closed();
+    showLogin(e.message === '409' ? 'Сейчас входят другие клиенты. Подождите минуту и попробуйте снова.'
+      : e.message === '503' ? 'SideKit ещё готовится. Попробуйте через минуту.'
+      : e.message === '400' ? texts.input : 'Не удалось начать вход. Проверьте интернет и попробуйте снова.');
+  }
+});
+
+challenge.addEventListener('submit', async ev => {
+  ev.preventDefault();
+  if (busy) return;
+  busy = true; clearTimeout(timer);
+  const values = Object.fromEntries(new FormData(challenge));
+  challenge.reset(); challenge.hidden = true; progress.hidden = false; status.textContent = texts.starting;
+  try { await secret('/' + job + '/code', values); }
+  catch (e) { if (e.message === '401') { busy = false; return closed(); } if (e.message === '400') status.textContent = 'Код — это 6 цифр.'; }
+  busy = false; refresh();
+});
+
+cancel.addEventListener('click', async () => {
+  if (job) { try { await call('/' + job, 'DELETE'); } catch {} }
+  query.value = ''; chosen.textContent = ''; showLogin('Вы вышли. Пароль и код не сохранялись.');
+});
+
+retry.addEventListener('click', () => { job ? refresh() : open(); });
+async function open() {
+  try {
+    if (invite) {
+      if (!/^[a-f0-9]{64}$/.test(invite)) return closed();
+      if (sessionStorage.getItem('sk-invite') !== invite || !token) {
+        token = (await call('/activate', 'POST', { invite })).token;
+        sessionStorage.setItem('sk-token', token); sessionStorage.setItem('sk-invite', invite); sessionStorage.removeItem('sk-job'); job = null;
+      }
+      history.replaceState(null, '', location.pathname);
+    }
+    if (!token) return closed();
+    await call('/access');
+    key().catch(() => {});
+    netOk();
+    if (job) { status.textContent = 'Восстанавливаем…'; refresh(); } else showLogin();
+  } catch (e) {
+    if (e.message === '401') return closed();
+    net(e); setTimeout(open, backoff());
+  }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && job) poll(0); });
+window.addEventListener('online', () => job ? poll(0) : open());
+open();
+"""
+
 
 
 def _open_tunnel(remote_port: int):
@@ -4470,8 +5496,9 @@ def _tunnel_err(t) -> str:
         return ""
 
 
-def _start_tunnel() -> tuple:
-    """Поднимает туннель; возвращает (процесс, публичный адрес, ошибка)."""
+def _start_tunnel(previous: str = "") -> tuple:
+    """Поднимает туннель; возвращает (процесс, публичный адрес, ошибка).
+    Сначала пробует прежний слот, чтобы выданные ссылки продолжали работать."""
     if _share_mode == "root":
         # Старый туннель, оборванный без выхода (перезапуск SideKit), может
         # держать порт на сервере — тогда новый не встанет. Снимаем только
@@ -4490,7 +5517,12 @@ def _start_tunnel() -> tuple:
     # машина раздаёт или висит старый туннель), ssh сразу выходит — берём
     # следующий. Так несколько машин раздают одновременно без настроек.
     err = ""
-    for port in SHARE_SLOTS:
+    slots = list(SHARE_SLOTS)
+    m = re.search(r"/p(\d+)$", previous or "")
+    if m and int(m.group(1)) in slots:
+        slots.remove(int(m.group(1)))
+        slots.insert(0, int(m.group(1)))
+    for port in slots:
         t = _open_tunnel(port)
         for _ in range(8):
             if t.poll() is not None:
@@ -4507,7 +5539,6 @@ def _start_tunnel() -> tuple:
 def share_start(folder: str, files: list) -> dict:
     """Включает раздачу выбранных .ipa одной ссылкой и проверяет всю цепочку
     снаружи (сервер → туннель → эта машина), прежде чем отдать ссылку."""
-    global _share_server, _share_tunnel
     if not share_available():
         return {"ok": False, "error": "У этого компьютера нет доступа к раздаче по ссылке."}
     if folder not in {f["path"] for f in share_folders()}:
@@ -4520,24 +5551,9 @@ def share_start(folder: str, files: list) -> dict:
     if not items:
         return {"ok": False, "error": "Не выбрано ни одного приложения"}
     import secrets
-    if _share_server is None:
-        try:
-            _share_server = ThreadingHTTPServer(("127.0.0.1", SHARE_PORT), _ShareHandler)
-        except OSError as e:
-            return {"ok": False, "error": f"Порт {SHARE_PORT} занят: {e}"}
-        threading.Thread(target=_share_server.serve_forever, daemon=True).start()
-    prefix = _share["prefix"]
-    if _share_tunnel is None or _share_tunnel.poll() is not None:
-        _share_tunnel, prefix, err = _start_tunnel()
-        if _share_tunnel is None:
-            if "Permission denied" in err and _share_mode == "key":
-                # Сервер не принял ключ — значит доступ отозвали или не дали.
-                status = _refresh_share_request()
-                if status != "approved":
-                    return {"ok": False, "error": "Доступ к раздаче с этого компьютера отозван. "
-                            "Можно запросить снова."}
-            remember_error("раздача по ссылке", err or "туннель не поднялся")
-            return {"ok": False, "error": "Не удалось включить раздачу: " + (err or "сервер не ответил")}
+    ok, prefix, err = _ensure_share_transport()
+    if not ok:
+        return {"ok": False, "error": "Не удалось включить раздачу: " + err}
     with _share_lock:
         _share.update(token=secrets.token_urlsafe(9), items=items, folder=folder,
                       started=time.time(), prefix=prefix)
@@ -4559,6 +5575,7 @@ def share_start(folder: str, files: list) -> dict:
 
 
 import atexit as _atexit
+_atexit.register(mobile_share_stop)
 _atexit.register(share_stop)        # закрыли SideKit — туннель не остаётся висеть
 
 
@@ -4639,6 +5656,8 @@ class Handler(BaseHTTPRequestHandler):
                 status["access"] = {"allowed": access_allowed(),
                                     "reason": _access.get("reason", "")}
                 self._send_json(status)
+            elif path == "/api/mobile-share/status":
+                self._send_json(mobile_share_status())
             elif path == "/api/share-status":
                 self._send_json(share_status())
             elif path == "/api/share-folders":
@@ -4792,6 +5811,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(apply_update_now())
             elif path == "/api/update-now":
                 self._send_json(update_now())
+            elif path in ("/api/mobile-share/start", "/api/mobile-share/stop"):
+                # Только из окна SideKit: чужая страница в браузере не может
+                # прислать сюда JSON без предварительного запроса CORS.
+                if self.headers.get_content_type() != "application/json" or \
+                        self.headers.get("Origin") not in (None, f"http://127.0.0.1:{self.server.server_port}"):
+                    self._send_json({"ok": False, "error": "запрос не из окна SideKit"})
+                elif path.endswith("/start"):
+                    self._send_json(mobile_share_start())
+                else:
+                    self._send_json(mobile_share_stop())
             elif path == "/api/share-start":
                 self._send_json(share_start(body.get("folder", ""), body.get("files") or []))
             elif path == "/api/share-stop":

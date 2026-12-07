@@ -339,6 +339,7 @@
   .storage-bar > div { height: 100%; background: #0071e3; }
   .storage-text { font-size: 12px; color: #6a6a6e; margin-bottom: 14px; text-align: center; }
   .bar-label { font-size: 12px; color: #1d1d1f; font-weight: 500; margin-top: 6px; }
+  .share-hint { font-size: 13px; color: #666; margin: 0 0 10px; line-height: 1.4; }
 </style>
 </head>
 <body>
@@ -393,6 +394,7 @@
          а попасть по ней случайно - неприятно. -->
     <button class="sidebar-btn report-btn" id="diagnoseBtn" style="display:none"
             onclick="runDiagnose(this)">🔌 Почему телефон не виден</button>
+    <button class="sidebar-btn report-btn" onclick="openMobileShare(this)">Раздать удалённые приложения</button>
     <button class="sidebar-btn report-btn" id="shareBtn" style="display:none" onclick="openShare()">📤 Раздача по ссылке</button>
     <button class="sidebar-btn report-btn" onclick="sendReport(this)">🧾 Сообщить об ошибке</button>
     <button class="sidebar-btn report-btn" id="updateAppBtn" onclick="updateApp(this)">⬆️ Обновить приложение</button>
@@ -420,6 +422,15 @@
       <div class="modal-title" id="shareTitle">Раздача по ссылке</div>
       <div id="shareBody"></div>
       <button class="modal-later" onclick="closeShare()">Закрыть</button>
+    </div>
+  </div>
+
+  <div class="modal-back" id="mobileShareModal" onclick="if (event.target === this) this.classList.remove('on')">
+    <div class="modal-card share-card" role="dialog" aria-modal="true" aria-label="Раздать удалённые приложения">
+      <div class="share-hint">Отправьте ссылку клиенту. Он откроет её в Safari на своём iPhone, войдёт в свой Apple ID и вернёт удалённые приложения — можно несколько за один вход. Раздача работает, пока SideKit открыт.</div>
+      <input id="mobileShareLink" class="share-link" aria-label="Ссылка на раздачу" readonly onclick="this.select()">
+      <button id="mobileShareCopy" class="modal-btn" onclick="copyMobileShare(this)">Скопировать ссылку</button>
+      <button class="modal-btn share-stop" onclick="stopMobileShare(this)">Выключить раздачу</button>
     </div>
   </div>
 
@@ -835,6 +846,56 @@ function el(tag, cls, text) {
 }
 
 function mb(bytes) { return Math.round(bytes / 1e6) + " МБ"; }
+
+async function openMobileShare(button) {
+  button.disabled = true;
+  try {
+    const old = button.textContent;
+    button.textContent = "Включаю раздачу…";
+    let result;
+    try {
+      result = await api("POST", "/api/mobile-share/start", {});
+    } finally {
+      button.textContent = old;
+    }
+    if (!result || !result.ok || !result.link) {
+      alert((result && result.error) || "Не удалось включить раздачу.");
+      return;
+    }
+    document.getElementById("mobileShareLink").value = result.link;
+    document.getElementById("mobileShareModal").classList.add("on");
+  } catch {
+    alert("Не удалось включить раздачу.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function copyMobileShare(button) {
+  const link = document.getElementById("mobileShareLink");
+  try {
+    await navigator.clipboard.writeText(link.value);
+  } catch {
+    link.select();
+    if (!document.execCommand("copy")) return;
+  }
+  button.textContent = "Скопировано";
+  setTimeout(() => { button.textContent = "Скопировать ссылку"; }, 1200);
+}
+
+async function stopMobileShare(button) {
+  button.disabled = true;
+  try {
+    const result = await api("POST", "/api/mobile-share/stop", {});
+    if (!result.ok) throw new Error();
+    document.getElementById("mobileShareLink").value = "";
+    document.getElementById("mobileShareModal").classList.remove("on");
+  } catch {
+    alert("Не удалось выключить раздачу.");
+  } finally {
+    button.disabled = false;
+  }
+}
 
 async function openShare() {
   document.getElementById("shareModal").classList.add("on");

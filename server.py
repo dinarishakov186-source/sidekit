@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-12-07.143-ipatool-2.7.0"
+SERVER_VERSION = "2026-12-07.144-ipatool-2.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -4790,6 +4790,8 @@ def mobile_share_start() -> dict:
 
 
 def mobile_share_stop() -> dict:
+    if not mobile_active():
+        return {"ok": True}
     with _mobile_lock:
         _mobile.update(invite=None, session_key=None, rsa=None, public_key=None)
         jobs = list(_mobile_jobs.values())
@@ -4811,11 +4813,15 @@ def mobile_share_status() -> dict:
 
 def _mobile_reaper() -> None:
     """Снимает брошенные входы и просроченные файлы."""
+    last_ok, failures = None, 0
     while mobile_active():
         time.sleep(20)
         if _share_tunnel is None or _share_tunnel.poll() is not None:
             ok, _, err = _ensure_share_transport()       # связь моргнула — поднимаем туннель
-            _mobile_log("туннель переподнят" if ok else "туннель не поднялся: " + err[:120])
+            if ok != last_ok or not ok and failures in (0, 15):
+                _mobile_log("туннель переподнят" if ok else "туннель не поднялся: " + err[:120])
+            failures = 0 if ok else failures + 1
+            last_ok = ok
         now = time.monotonic()
         with _mobile_lock:
             jobs = list(_mobile_jobs.values())
@@ -5073,7 +5079,18 @@ class _MobileRoutes:
                 return h._plain(200, _mobile_manifest(job, n, self.base), "text/xml; charset=utf-8", head)
             if api[3] == "app.ipa":
                 pkg = job.packages[n]
+                began = time.monotonic()
+                rng = h.headers.get("Range") or ""
+                if not head:
+                    _mobile_log(f"{job.id[:8]} iPhone начал качать «{pkg['name']}» {rng}".rstrip())
                 sent = h._send_file(pkg["file"], head)
+                if not head:
+                    took = max(time.monotonic() - began, 0.1)
+                    start = int(re.match(r"bytes=(\d*)", rng).group(1) or 0) if rng.startswith("bytes=") else 0
+                    got = max(0, (sent or 0) - start)
+                    _mobile_log(f"{job.id[:8]} передано {got / 1e6:.0f} из {pkg['size'] / 1e6:.0f} МБ "
+                                f"за {took:.0f} с ({got / took / 1e6:.1f} МБ/с)"
+                                + ("" if (sent or 0) >= pkg["size"] else " — оборвалось"))
                 with job.lock:
                     pkg["served"] = max(pkg["served"], sent or 0)
                     job.touched = time.monotonic()
@@ -5507,11 +5524,20 @@ def _start_tunnel(previous: str = "") -> tuple:
             subprocess.run(_share_ssh_base() + [
                 f"pid=$(ss -ltnpH 'sport = :{SHARE_ROOT_PORT}' | grep -o 'pid=[0-9]*' "
                 "| head -1 | cut -d= -f2); [ -n \"$pid\" ] && "
-                "[ \"$(ps -o comm= -p $pid)\" = sshd ] && kill $pid; true"],
+                "case \"$(ps -o comm= -p $pid)\" in sshd*) kill $pid;; esac; true"],
                 capture_output=True, timeout=20, **NO_CONSOLE)
         except Exception:
             pass
+        if not IS_WINDOWS:
+            # Хвост прошлого запуска SideKit на этом Маке (родитель умер, а
+            # ssh живёт) держит порт: снимаем его — наш туннель сейчас не жив.
+            subprocess.run(["pkill", "-f", f"-R 127.0.0.1:{SHARE_ROOT_PORT}:127.0.0.1:{SHARE_PORT}"],
+                           capture_output=True, timeout=10)
         t = _open_tunnel(SHARE_ROOT_PORT)
+        for _ in range(8):                   # сразу вышел = порт не отдали
+            if t.poll() is not None:
+                return None, "", _tunnel_err(t) or "туннель не поднялся"
+            time.sleep(0.5)
         return t, f"https://{SHARE_HOST}/mac", ""
     # Ключ ipashare: занимаем первый свободный слот. Если слот занят (другая
     # машина раздаёт или висит старый туннель), ssh сразу выходит — берём

@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-12-12.149-shelf-fix"
+SERVER_VERSION = "2026-12-12.150-checked"
 
 
 # ---------------------------------------------------------------------------
@@ -932,7 +932,29 @@ def ipatool_auth_status() -> dict:
     cached = _auth_status_cache["value"]
     if cached and now - _auth_status_cache["time"] < 30:
         return cached
+    if cached:
+        # Ответ устарел: окну отдаём прежний сразу, свежий спрашиваем в фоне.
+        # ipatool отвечает 2–5 с (холодный — дольше), окно ждать не должно.
+        if _auth_status_lock.acquire(blocking=False):
+            def refresh():
+                try:
+                    _auth_status_refresh()
+                finally:
+                    _auth_status_lock.release()
+            threading.Thread(target=refresh, daemon=True).start()
+        return cached
+    with _auth_status_lock:          # один вопрос к ipatool за раз
+        cached = _auth_status_cache["value"]
+        if cached and time.time() - _auth_status_cache["time"] < 30:
+            return cached
+        return _auth_status_refresh()
 
+
+_auth_status_lock = threading.Lock()
+
+
+def _auth_status_refresh() -> dict:
+    now = time.time()
     tool = active_ipatool()
     status = None
     if tool:
@@ -940,7 +962,7 @@ def ipatool_auth_status() -> dict:
             result = subprocess.run(
                 [tool, "auth", "info", "--non-interactive", "--format", "json"]
                 + ipatool_keychain_args(),
-                capture_output=True, text=True, timeout=10, **NO_CONSOLE)
+                capture_output=True, text=True, timeout=25, **NO_CONSOLE)
             # ipatool reports failures on stderr, so reading stdout alone
             # leaves "not signed in" looking like "couldn't tell" - and the
             # fallback to the local record then claims an account is signed
@@ -6644,13 +6666,14 @@ def restart_with_python(exe: str) -> None:
             pass
         os.environ["SIDEKIT_PYSWITCH"] = "1"
         os.environ["SIDEKIT_HOME"] = str(RESOURCES_DIR)
-        if IS_WINDOWS and exe.lower().endswith("python.exe"):
-            windowless = Path(exe).with_name("pythonw.exe")
+        target = exe
+        if IS_WINDOWS and target.lower().endswith("python.exe"):
+            windowless = Path(target).with_name("pythonw.exe")
             if windowless.exists():
-                exe = str(windowless)
-        args = [exe, os.path.abspath(__file__), "--port", str(_server_port)]
+                target = str(windowless)
+        args = [target, os.path.abspath(__file__), "--port", str(_server_port)]
         try:
-            os.execv(exe, args)
+            os.execv(target, args)
         except Exception:
             subprocess.Popen(args, **NO_CONSOLE)
             os._exit(0)
@@ -7796,6 +7819,8 @@ def main():
     write_lock(port)
     url = f"http://127.0.0.1:{port}/"
     threading.Thread(target=_shelf_janitor, daemon=True).start()
+    # Ответ «кто вошёл» готовим заранее: окно спросит его первым делом.
+    threading.Thread(target=lambda: (time.sleep(0.5), ipatool_auth_status()), daemon=True).start()
 
     def open_browser():
         time.sleep(0.4)

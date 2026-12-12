@@ -2280,8 +2280,8 @@ async function checkAppleIdStatus() {
 (async function boot() {
   document.getElementById("tabInstalled").classList.add("active");
   await refreshStatus();
-  await checkAppleIdStatus();
-  await loadDevices();
+  // Вход в Apple ID проверяет ipatool (2–4 с) — телефоны не ждут его.
+  await Promise.all([checkAppleIdStatus(), loadDevices()]);
   checkUpdateNote();
   setTimeout(checkUpdateNote, 8000);     // кнопка «Раздача» — после фоновой проверки доступа к серверу
   setInterval(checkUpdateNote, 60000);   // раз в минуту, запрос местный и дешёвый

@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-12-12.148-shelf-folders"
+SERVER_VERSION = "2026-12-12.149-shelf-fix"
 
 
 # ---------------------------------------------------------------------------
@@ -4764,9 +4764,9 @@ MOBILE_PACKAGE_LIFETIME = 45 * 60        # готовый файл ждёт ус
 PILOT_SHA = {
     # отпечатки распакованных движков (сборка из ~/sidekit-src/ipatool)
     # pilot2 = то же + полка SideKit
-    "sidekit-pilot2-darwin": "bdec46dbd890e9fb45d0fddd7ab77eba87c05ed8c3b4cb965e33d79b5d067f47",
-    "sidekit-pilot2-windows-amd64.exe": "160bd0e0dd0b2edcc9d7fc6902359a645f822040797f92221b14ebf42b2ddd4e",
-    "sidekit-pilot2-windows-arm64.exe": "4a3a25b1a159978bfb5402f4fe73946534f3dbe2abd7aec2d627bd5b04a11c50",
+    "sidekit-pilot2-darwin": "39ffa6d221da2a44c03e50fea2454e7fb41930086c02c751fc550a0df4a963d0",
+    "sidekit-pilot2-windows-amd64.exe": "816beaa083edfe7aec923724f64167e1d7e0225517b913efd1638c3cfd47dfb0",
+    "sidekit-pilot2-windows-arm64.exe": "94ae003a7bc680b6f8db0ec7f1b40877c91b07a0fac5c11ae9aff1a82ae18d69",
 }
 
 
@@ -6933,9 +6933,9 @@ FIXED_IPATOOL_SHA = {
     # ipatool 2.8.1 (majd, 11.11.2026), собран нами из исходников: Apple в ноябре
     # снова сменила вход, 2.7.0 получал «something went wrong» (12.12.2026).
     # 281k = 2.8.1 + полка SideKit (SIDEKIT_SHELF_DIR) + замеры (SIDEKIT_TIMINGS).
-    "ipatool-281k-mac-arm64": "644d16016f77a53071cca2c8efc88cb8311874b86e6935943a2416b972af682e",
-    "ipatool-281k-mac-amd64": "8a83c5f32fcbde1a48c46921e88d636f33fcb2eb14bcabf192585caaf15142d3",
-    "ipatool-281k.exe":       "457a60d3b3a66ef3898994676d5c7378ce4235d53a0316c34e1c72a9ef478760",
+    "ipatool-281k-mac-arm64": "8bc02196b5cedc4a72c94cb5acdf78139a2c3a42aad9ad04feb7b04bbbb5c0c4",
+    "ipatool-281k-mac-amd64": "a732a25620ae349100ca7e056d49da5be4af7f574028aabd2037b41627a0266a",
+    "ipatool-281k.exe":       "e4ee15cc9f5e58d3b63e0d6d59addcbf951d61a06346055649ee82ea2f49af38",
 }
 
 # Заведомо рабочие отпечатки. Движок доверяет вшитому файлу ТОЛЬКО если его

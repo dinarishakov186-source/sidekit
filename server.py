@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-12-07.144-ipatool-2.7.0"
+SERVER_VERSION = "2026-12-12.148-shelf-folders"
 
 
 # ---------------------------------------------------------------------------
@@ -268,12 +268,52 @@ def get_status() -> dict:
 # subprocess helpers
 # ---------------------------------------------------------------------------
 
+def _kill_tree(proc) -> None:
+    """Гасит процесс вместе с его детьми. Иначе ребёнок держит трубу вывода,
+    и ожидание вывода после таймаута висит вечно (окно «загружаю» до перезапуска)."""
+    try:
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15, **NO_CONSOLE)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _run_bounded(cmd: list, timeout, stdin_payload: str | None = None):
+    """Как subprocess.run, но таймаут соблюдается всегда: (код, вывод, ошибки, вышло_время)."""
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=not IS_WINDOWS, **NO_CONSOLE)
+    try:
+        out, err = proc.communicate(stdin_payload, timeout=timeout)
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except Exception:
+            out, err = "", ""
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        return 1, out or "", err or "", True
+
+
 def run(cmd: list[str], timeout: int | None = 300) -> tuple[int, str, str]:
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **NO_CONSOLE)
-        return result.returncode, result.stdout, result.stderr
-    except subprocess.TimeoutExpired:
-        return 1, "", "timed out"
+        rc, out, err, timed_out = _run_bounded(cmd, timeout)
+        if timed_out:
+            return 1, "", "timed out"
+        return rc, out, err
     except Exception as e:
         return 1, "", str(e)
 
@@ -1664,6 +1704,146 @@ def device_app_item_id(bundle_id: str, udid: str | None) -> int | None:
 
 KNOWN_APPS_FILE = LOCK_DIR / "known_apps.json"
 RESTORE_DIR = LOCK_DIR / "restore"
+
+# Полка: тела приложений, скачанные у Apple. Тело одинаково для всех Apple ID
+# (проверено на Почта Банке двух аккаунтов: отличается только лицензия), поэтому
+# для следующего аккаунта ipatool/движок берут тело с полки и просят у Apple
+# только лицензию — секунды вместо минуты. Читают папку из SIDEKIT_SHELF_DIR.
+SHELF_DIR = LOCK_DIR / "shelf"
+SHELF_MAX_BYTES = 15 * 1024 ** 3        # больше — убираем самое давнее
+SHELF_MIN_FREE = 5 * 1024 ** 3          # диску оставляем не меньше
+os.environ["SIDEKIT_SHELF_DIR"] = str(SHELF_DIR)
+
+
+def prune_shelf() -> None:
+    """Убирает с полки недокачанное и самое давнее, пока полка не влезет в
+    предел и на диске не останется запаса."""
+    try:
+        if not SHELF_DIR.is_dir():
+            return
+        now = time.time()
+        books = []
+        for f in SHELF_DIR.iterdir():
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if f.name.endswith(".part"):
+                if now - st.st_mtime > 3600:
+                    f.unlink(missing_ok=True)
+                continue
+            if f.suffix == ".ipa":
+                books.append((st.st_mtime, st.st_size, f))
+        books.sort()
+        total = sum(size for _, size, _ in books)
+        free = shutil.disk_usage(str(SHELF_DIR)).free
+        while books and (total > SHELF_MAX_BYTES or free < SHELF_MIN_FREE):
+            _, size, f = books.pop(0)
+            try:
+                f.unlink()
+                total -= size
+                free += size
+            except OSError:
+                pass
+    except Exception as e:
+        remember_error("уборка полки", str(e))
+
+
+_shelf_scan_cache: dict = {}
+
+
+def _fairplay_encrypted(z, names) -> bool:
+    """Оригинал из магазина Apple: главный файл программы зашифрован (cryptid=1).
+    Переподписанные и расшифрованные сборки на полку не берём."""
+    import plistlib, struct
+    info = next((n for n in names if n.count("/") == 2 and n.endswith(".app/Info.plist")), None)
+    if not info:
+        return False
+    exe = plistlib.loads(z.read(info)).get("CFBundleExecutable")
+    if not exe:
+        return False
+    with z.open(info.rsplit("/", 1)[0] + "/" + exe) as f:
+        data = f.read(65536)
+    if len(data) < 32 or struct.unpack("<I", data[:4])[0] != 0xFEEDFACF:
+        return False
+    ncmds, off = struct.unpack("<I", data[16:20])[0], 32
+    for _ in range(ncmds):
+        if off + 20 > len(data):
+            return False
+        cmd, size = struct.unpack("<II", data[off:off + 8])
+        if cmd in (0x21, 0x2C):
+            return struct.unpack("<I", data[off + 16:off + 20])[0] == 1
+        if size <= 0:
+            return False
+        off += size
+    return False
+
+
+def _shelf_key_of_ipa(path: Path) -> str:
+    """Ключ полки для готового .ipa из магазина Apple или "" — если файл
+    переподписан (не оригинал Apple) или без отметок версии."""
+    import zipfile, plistlib
+    st = path.stat()
+    sig = (str(path), st.st_size, int(st.st_mtime))
+    if sig in _shelf_scan_cache:
+        return _shelf_scan_cache[sig]
+    key = ""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            resigned = any(n.count("/") == 2 and n.endswith(".app/embedded.mobileprovision")
+                           for n in names)
+            if not resigned and "iTunesMetadata.plist" in names and _fairplay_encrypted(z, names):
+                md = plistlib.loads(z.read("iTunesMetadata.plist"))
+                item, version = md.get("itemId"), md.get("softwareVersionExternalIdentifier")
+                if item and version and str(item).isdigit() and str(version).isdigit():
+                    key = "%s-%s-ios" % (item, version)
+    except Exception:
+        key = ""
+    _shelf_scan_cache[sig] = key
+    return key
+
+
+def refresh_shelf_index() -> int:
+    """Готовые .ipa из папок раздачи и выгрузок — тоже «книги» полки: движок
+    берёт из них тело, а лицензию просит у Apple для своего аккаунта.
+    Копий не делаем — пишем только адреса в shelf/external.json."""
+    index = {}
+    dirs = [Path(f["path"]) for f in share_folders() if f.get("path")]
+    dirs += [DOWNLOADS_DIR, LOCK_DIR / "exported"]
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except Exception:
+            continue
+        for n in names:
+            if not n.lower().endswith(".ipa"):
+                continue
+            try:
+                key = _shelf_key_of_ipa(d / n)
+            except Exception:
+                continue
+            if key and key not in index:
+                index[key] = str(d / n)
+    try:
+        SHELF_DIR.mkdir(parents=True, exist_ok=True)
+        target = SHELF_DIR / "external.json"
+        tmp = SHELF_DIR / "external.json.tmp"
+        tmp.write_text(json.dumps(index, ensure_ascii=False, indent=0), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception as e:
+        remember_error("список готовых .ipa для полки", str(e))
+    return len(index)
+
+
+def _shelf_janitor() -> None:
+    while True:
+        try:
+            refresh_shelf_index()
+        except Exception as e:
+            remember_error("список готовых .ipa для полки", str(e))
+        prune_shelf()
+        time.sleep(600)
 EXPORTED_DIR = LOCK_DIR / "exported"   # выгруженные .ipa, когда Рабочий стол закрыт TCC
 
 # ---------------------------------------------------------------------------
@@ -2112,12 +2292,14 @@ def _run_device_script(script: str, udid: str | None, stdin_payload: str | None 
     JSON output, or None. The device libraries are async and noisy on
     shutdown, so they live in a subprocess rather than in this server."""
     try:
-        result = subprocess.run(
+        _rc, stdout, _err, timed_out = _run_bounded(
             [PYTHON_EXE, "-W", "ignore", "-c", script, udid or ""] + (extra_args or []),
-            input=stdin_payload, text=True, capture_output=True, timeout=timeout, **NO_CONSOLE)
+            timeout, stdin_payload)
     except Exception:
         return None
-    for line in (result.stdout or "").splitlines():
+    if timed_out:
+        return None
+    for line in (stdout or "").splitlines():
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -3587,6 +3769,46 @@ def prefetch_icons(bundle_ids: list, udid: str | None) -> None:
 
 
 _store_icon_lock = threading.Lock()
+# Значки из App Store тянет один фоновый работник. Раньше их тянул сам запрос
+# окна под общим замком: до 4 стран по 20 с + картинка 40 с на значок, и
+# запросы значков занимали все соединения окна — «Установленные» и статус
+# раздачи висели на «загружаю» до перезапуска.
+_icon_wanted: set = set()
+_icon_wanted_lock = threading.Lock()
+_icon_worker_on = False
+_icon_failed: dict = {}
+
+
+def _queue_store_icon(bundle_id: str) -> None:
+    global _icon_worker_on
+    if time.time() - _icon_failed.get(bundle_id, 0) < 600:
+        return                              # недавно не нашли — не долбим Apple
+    with _icon_wanted_lock:
+        _icon_wanted.add(bundle_id)
+        if _icon_worker_on:
+            return
+        _icon_worker_on = True
+    threading.Thread(target=_icon_worker, daemon=True).start()
+
+
+def _icon_worker() -> None:
+    global _icon_worker_on
+    while True:
+        with _icon_wanted_lock:
+            batch = sorted(_icon_wanted)[:100]
+            _icon_wanted.difference_update(batch)
+            if not batch:
+                _icon_worker_on = False
+                return
+        try:
+            with _store_icon_lock:
+                fetch_store_icons(batch)
+        except Exception as e:
+            remember_error("значки App Store", str(e))
+        marks = _store_icon_marks()
+        for bundle_id in batch:
+            if bundle_id not in marks:
+                _icon_failed[bundle_id] = time.time()
 STORE_ICON_MARKS = ICONS_DIR / "from_store.json"
 
 
@@ -4541,9 +4763,10 @@ MOBILE_IDLE_LIMIT = 20 * 60              # вошёл и ничего не де�
 MOBILE_PACKAGE_LIFETIME = 45 * 60        # готовый файл ждёт установки
 PILOT_SHA = {
     # отпечатки распакованных движков (сборка из ~/sidekit-src/ipatool)
-    "sidekit-pilot-darwin": "0b8c15d3c8b39095c7a2c72b69d318d8d8dc6338ca7fff61e35a9013dccc327d",
-    "sidekit-pilot-windows-amd64.exe": "41b4458437ca310ae31a6a084f7db731fc10bfe6a297c22a633a2df59d342552",
-    "sidekit-pilot-windows-arm64.exe": "8c6f6525cda963629c89e4839d4149a2e9ee5af812f3c54dee9fff6166254a9f",
+    # pilot2 = то же + полка SideKit
+    "sidekit-pilot2-darwin": "bdec46dbd890e9fb45d0fddd7ab77eba87c05ed8c3b4cb965e33d79b5d067f47",
+    "sidekit-pilot2-windows-amd64.exe": "160bd0e0dd0b2edcc9d7fc6902359a645f822040797f92221b14ebf42b2ddd4e",
+    "sidekit-pilot2-windows-arm64.exe": "4a3a25b1a159978bfb5402f4fe73946534f3dbe2abd7aec2d627bd5b04a11c50",
 }
 
 
@@ -4551,8 +4774,8 @@ def _pilot_asset() -> str:
     if IS_WINDOWS:
         arm = "ARM64" in (os.environ.get("PROCESSOR_ARCHITECTURE", "") +
                           os.environ.get("PROCESSOR_ARCHITEW6432", "")).upper()
-        return "sidekit-pilot-windows-" + ("arm64" if arm else "amd64") + ".exe"
-    return "sidekit-pilot-darwin"
+        return "sidekit-pilot2-windows-" + ("arm64" if arm else "amd64") + ".exe"
+    return "sidekit-pilot2-darwin"
 
 
 _pilot_lock = threading.Lock()
@@ -4744,6 +4967,7 @@ def _pilot_env(tmp: Path) -> dict:
             env.pop(k, None)
     env.update({"TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp), "GOMEMLIMIT": "400MiB",
                 "SIDEKIT_STATE_FILE": str(MOBILE_DIR / "machine-state.json"),
+                "SIDEKIT_SHELF_DIR": str(SHELF_DIR),
                 "SIDEKIT_TIMINGS": str(MOBILE_DIR / "timings.log")})
     return env
 
@@ -4909,6 +5133,9 @@ def _mobile_watch(job: _MobileJob) -> None:
                 job.state = st
     job.proc.wait()
     with job.lock:
+        if not mobile_active() or job.state == "cancelled":
+            job.closed = True              # раздачу выключили — это не сбой
+            return
         job.closed = True
         job.pilot_waiting = False
         if job.state in ("starting", "code", "catalog", "download", "transfer", "browse"):
@@ -5638,6 +5865,31 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        self._timed(self._do_GET)
+
+    def do_POST(self):
+        self._timed(self._do_POST)
+
+    def _timed(self, fn) -> None:
+        """Медленные запросы окна пишем в slow.log — по нему видно, что
+        именно висело, если окно опять застрянет на «загружаю»."""
+        started = time.time()
+        try:
+            fn()
+        finally:
+            took = time.time() - started
+            if took > 20:
+                try:
+                    log = LOCK_DIR / "slow.log"
+                    if log.exists() and log.stat().st_size > 256 * 1024:
+                        log.unlink()
+                    with open(log, "a", encoding="utf-8") as f:
+                        f.write("%s %5.0f с %s %s\n" % (time.strftime("%d.%m %H:%M:%S"), took,
+                                                        self.command, self.path.split("?")[0]))
+                except Exception:
+                    pass
+
+    def _do_GET(self):
         try:
             path = self.path.split("?")[0]
             query = {}
@@ -5751,23 +6003,19 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/app-icon":
                 bundle_id = query.get("bundle_id", "")
                 icon = read_cached_icon(bundle_id, wait_seconds=3.0)
-                if icon is not None and len(icon) < PLACEHOLDER_ICON_LIMIT \
-                        and bundle_id not in _store_icon_marks():
-                    with _store_icon_lock:
-                        fetch_store_icons([bundle_id])
-                    icon = read_cached_icon(bundle_id, wait_seconds=1.0) or icon
-                if icon is None:
-                    # Значка с телефона нет - пробуем App Store.
-                    with _store_icon_lock:
-                        fetch_store_icons([bundle_id])
-                    icon = read_cached_icon(bundle_id, wait_seconds=1.0)
+                # Нет значка или серая заглушка — App Store спросит фоновый
+                # работник; запрос окна не ждёт сеть ни секунды.
+                provisional = icon is None or (len(icon) < PLACEHOLDER_ICON_LIMIT
+                                               and bundle_id not in _store_icon_marks())
+                if provisional:
+                    _queue_store_icon(bundle_id)
                 if icon is None:
                     self._send_json({"error": "no icon"}, status=404)
                 else:
                     self.send_response(200)
                     self.send_header("Content-Type", icon_content_type(icon))
                     self.send_header("Content-Length", str(len(icon)))
-                    self.send_header("Cache-Control", "max-age=86400")
+                    self.send_header("Cache-Control", "no-store" if provisional else "max-age=86400")
                     self.end_headers()
                     self.wfile.write(icon)
             elif path == "/api/memory-stats":
@@ -5803,7 +6051,7 @@ class Handler(BaseHTTPRequestHandler):
             remember_error(self.path.split("?")[0], traceback.format_exc())
             self._send_json({"error": str(e), "trace": traceback.format_exc()}, status=500)
 
-    def do_POST(self):
+    def _do_POST(self):
         try:
             path = self.path.split("?")[0]
             body = self._read_json_body()
@@ -6682,9 +6930,12 @@ def ensure_legacy_ipatool() -> Path | None:
 # («no usable authentication response»). 2.7.0 чинит. Отпечатки РАСПАКОВАННЫХ
 # бинарников, сверены с официальными .sha256sum.
 FIXED_IPATOOL_SHA = {
-    "ipatool-fixed-mac-arm64": "ba0f7992016c06a24501dfdd6bd55505ef179af15a4d17fc049f1d577c702fc7",
-    "ipatool-fixed-mac-amd64": "f37f1eb183214e36252f5f366845642e9eeca48b904ec0fa3e75f633e4816050",
-    "ipatool-fixed.exe":       "7b83589b74ad533f5d5dbab0ca87a5cb76b123bcbeb2553d57e9c154e35d8755",
+    # ipatool 2.8.1 (majd, 11.11.2026), собран нами из исходников: Apple в ноябре
+    # снова сменила вход, 2.7.0 получал «something went wrong» (12.12.2026).
+    # 281k = 2.8.1 + полка SideKit (SIDEKIT_SHELF_DIR) + замеры (SIDEKIT_TIMINGS).
+    "ipatool-281k-mac-arm64": "644d16016f77a53071cca2c8efc88cb8311874b86e6935943a2416b972af682e",
+    "ipatool-281k-mac-amd64": "8a83c5f32fcbde1a48c46921e88d636f33fcb2eb14bcabf192585caaf15142d3",
+    "ipatool-281k.exe":       "457a60d3b3a66ef3898994676d5c7378ce4235d53a0316c34e1c72a9ef478760",
 }
 
 # Заведомо рабочие отпечатки. Движок доверяет вшитому файлу ТОЛЬКО если его
@@ -6717,9 +6968,9 @@ def _good_fixed(path: Path) -> bool:
 def _fixed_ipatool_asset() -> str:
     """Имя файла рабочего ipatool под эту машину (архитектура важна)."""
     if IS_WINDOWS:
-        return "ipatool-fixed.exe"
+        return "ipatool-281k.exe"
     arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
-    return "ipatool-fixed-mac-" + arch
+    return "ipatool-281k-mac-" + arch
 
 
 def ensure_fixed_ipatool() -> Path | None:
@@ -7544,6 +7795,7 @@ def main():
     _server, _server_port = server, port
     write_lock(port)
     url = f"http://127.0.0.1:{port}/"
+    threading.Thread(target=_shelf_janitor, daemon=True).start()
 
     def open_browser():
         time.sleep(0.4)

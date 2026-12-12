@@ -525,17 +525,32 @@ async function api(method, path, body) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
-  let res;
+  // Запрос не может висеть вечно: иначе зависшие запросы занимают все
+  // соединения окна и любая кнопка дальше крутит «загружаю» до перезапуска.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 150000);
+  opts.signal = ctl.signal;
+  let res, data;
   try {
-    res = await fetch(path, opts);
-    showEngineTrouble(false);
-  } catch (e) {
-    // Движок не отвечает: чаще всего его перезапустили, и окно осталось на
-    // старом адресе. Молчать нельзя - иначе выглядит как «всё сломалось».
-    showEngineTrouble(true);
-    throw e;
+    try {
+      res = await fetch(path, opts);
+      showEngineTrouble(false);
+    } catch (e) {
+      if (ctl.signal.aborted) throw new Error("SideKit не ответил за 2,5 минуты. Попробуй ещё раз.");
+      // Движок не отвечает: чаще всего его перезапустили, и окно осталось на
+      // старом адресе. Молчать нельзя - иначе выглядит как «всё сломалось».
+      showEngineTrouble(true);
+      throw e;
+    }
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (ctl.signal.aborted) throw new Error("SideKit не ответил за 2,5 минуты. Попробуй ещё раз.");
+      throw e;
+    }
+  } finally {
+    clearTimeout(timer);
   }
-  const data = await res.json();
   if (!res.ok && data && data.trace) {
     // Сбой внутри программы: показываем понятную причину, а подробности
     // уже записаны и уедут в отчёт.

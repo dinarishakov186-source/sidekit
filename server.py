@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-12-12.150-checked"
+SERVER_VERSION = "2026-12-12.151-keyring-file"
 
 
 # ---------------------------------------------------------------------------
@@ -732,18 +732,13 @@ PASSPHRASE_FILE = LOCK_DIR / "ipatool.passphrase"
 
 
 def ipatool_keychain_args() -> list:
-    """On macOS: nothing. ipatool stores its session in the system Keychain
-    there, and --keychain-passphrase applies only to its FILE-based keyring -
-    passing it would add an unlock step without replacing anything.
+    """Пароль файловой связки ipatool, на всех платформах.
 
-    On Windows there IS no system keychain for ipatool to use, so it falls
-    back to that file keyring - and refuses to save anything without a
-    passphrase ("keychain passphrase is required when not running in
-    interactive mode"). SideKit keeps one for it: generated once, stored in
-    the user's own app-data folder, never shown to anyone. Nobody has to
-    remember it - it exists purely because ipatool insists on having one."""
-    if not IS_WINDOWS:
-        return []
+    На Маке сессию тоже держим в файле (SIDEKIT_KEYRING_DIR в окружении),
+    а не в связке ключей: связка пускает к записи только ту сборку ipatool,
+    что её создала, поэтому после каждого обновления движка macOS спрашивала
+    пароль при каждом действии. Файл с паролем этого не требует. Пароль
+    создаётся один раз, лежит в папке данных, никому не показывается."""
     try:
         if PASSPHRASE_FILE.exists():
             secret = PASSPHRASE_FILE.read_text(encoding="utf-8").strip()
@@ -784,6 +779,10 @@ def ipatool_keychain_args() -> list:
 # ---------------------------------------------------------------------------
 
 KEYCHAIN_SERVICE = "ipatool-auth.service"
+# Папка файловой связки ipatool (см. ipatool_keychain_args): задаётся в
+# окружении, чтобы ВСЕ вызовы ipatool-детей хранили сессию в файле.
+KEYRING_DIR = LOCK_DIR / "keyring"
+os.environ["SIDEKIT_KEYRING_DIR"] = str(KEYRING_DIR)
 KEYCHAIN_ACCOUNT = "account"
 
 
@@ -6956,9 +6955,9 @@ FIXED_IPATOOL_SHA = {
     # ipatool 2.8.1 (majd, 11.11.2026), собран нами из исходников: Apple в ноябре
     # снова сменила вход, 2.7.0 получал «something went wrong» (12.12.2026).
     # 281k = 2.8.1 + полка SideKit (SIDEKIT_SHELF_DIR) + замеры (SIDEKIT_TIMINGS).
-    "ipatool-281k-mac-arm64": "8bc02196b5cedc4a72c94cb5acdf78139a2c3a42aad9ad04feb7b04bbbb5c0c4",
-    "ipatool-281k-mac-amd64": "a732a25620ae349100ca7e056d49da5be4af7f574028aabd2037b41627a0266a",
-    "ipatool-281k.exe":       "e4ee15cc9f5e58d3b63e0d6d59addcbf951d61a06346055649ee82ea2f49af38",
+    "ipatool-281k-mac-arm64": "474cb68549468e9d1ab9a74994984d9c13e11a87f2e13d17cd8669f8c067b8c3",
+    "ipatool-281k-mac-amd64": "153f6cf92b3e877dc17e1ed7c47e36ba71d6f77ed5234c65ec4a2968a5d6c590",
+    "ipatool-281k.exe":       "7eeee5a3e381e61dd1002e706b7d1edd74ae077f52c9eeedfdaa37833139f0cd",
 }
 
 # Заведомо рабочие отпечатки. Движок доверяет вшитому файлу ТОЛЬКО если его
@@ -7017,13 +7016,14 @@ def ensure_fixed_ipatool() -> Path | None:
     # (файл скачивается, но не распаковывается — так «слетал» вход на винде).
     # GitHub остаётся запасным на случай, если VPS недоступен.
     sources = [GUARD_URL + "/bin/" + name + ".gz", UPDATE_BASE + name + ".gz"]
-    last_err = ""
+    errs = []
     for url in sources:
+        where = "зеркало" if url.startswith(GUARD_URL) else "GitHub"
         try:
             packed = _fetch(url, timeout=300)
             data = gzip.decompress(packed)          # битый/обрезанный .gz упадёт здесь
             if hashlib.sha256(data).hexdigest() != want:
-                last_err = "отпечаток не совпал (" + url.split("//", 1)[-1][:40] + ")"
+                errs.append(where + ": отпечаток не совпал")
                 continue
             USER_BIN_DIR.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
@@ -7031,9 +7031,11 @@ def ensure_fixed_ipatool() -> Path | None:
                 os.chmod(dst, 0o755)
             return dst
         except Exception as e:
-            last_err = str(e)[:120]
+            errs.append(where + ": " + str(e)[:100])
             continue
-    remember_error("докачка рабочего ipatool", last_err or "не удалось ни с зеркала, ни с GitHub")
+    # Все причины, а не последняя: раньше 404 GitHub прятал настоящую —
+    # «отпечаток не совпал» на зеркале.
+    remember_error("докачка рабочего ipatool " + name, "; ".join(errs) or "не удалось ни с зеркала, ни с GitHub")
     return None
 
 

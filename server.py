@@ -114,7 +114,7 @@ LOCK_FILE = LOCK_DIR / "server.lock"
 # forever. Closing the browser tab does NOT stop the Python process behind
 # it, so without this check a months-old process could quietly keep
 # serving every future double-click of a newly downloaded SideKit.app.
-SERVER_VERSION = "2026-12-12.151-keyring-file"
+SERVER_VERSION = "2026-12-14.152-ru-storefront"
 
 
 # ---------------------------------------------------------------------------
@@ -4785,9 +4785,9 @@ MOBILE_PACKAGE_LIFETIME = 45 * 60        # готовый файл ждёт ус
 PILOT_SHA = {
     # отпечатки распакованных движков (сборка из ~/sidekit-src/ipatool)
     # pilot2 = то же + полка SideKit
-    "sidekit-pilot2-darwin": "39ffa6d221da2a44c03e50fea2454e7fb41930086c02c751fc550a0df4a963d0",
-    "sidekit-pilot2-windows-amd64.exe": "816beaa083edfe7aec923724f64167e1d7e0225517b913efd1638c3cfd47dfb0",
-    "sidekit-pilot2-windows-arm64.exe": "94ae003a7bc680b6f8db0ec7f1b40877c91b07a0fac5c11ae9aff1a82ae18d69",
+    "sidekit-pilot3-darwin": "37c268b2d8baed192e9336b2498abeec244d85d9cdae4fa1bfa9d63e0f76d780",
+    "sidekit-pilot3-windows-amd64.exe": "9853f1eef52fff482383697061474d5c01babba077bd317b80ff2e961f84fd66",
+    "sidekit-pilot3-windows-arm64.exe": "48ddcce274386de611faf776d477db573f4e95dc355a51d3363f179e9df7e1b5",
 }
 
 
@@ -4795,8 +4795,8 @@ def _pilot_asset() -> str:
     if IS_WINDOWS:
         arm = "ARM64" in (os.environ.get("PROCESSOR_ARCHITECTURE", "") +
                           os.environ.get("PROCESSOR_ARCHITEW6432", "")).upper()
-        return "sidekit-pilot2-windows-" + ("arm64" if arm else "amd64") + ".exe"
-    return "sidekit-pilot2-darwin"
+        return "sidekit-pilot3-windows-" + ("arm64" if arm else "amd64") + ".exe"
+    return "sidekit-pilot3-darwin"
 
 
 _pilot_lock = threading.Lock()
@@ -6955,9 +6955,11 @@ FIXED_IPATOOL_SHA = {
     # ipatool 2.8.1 (majd, 11.11.2026), собран нами из исходников: Apple в ноябре
     # снова сменила вход, 2.7.0 получал «something went wrong» (12.12.2026).
     # 281k = 2.8.1 + полка SideKit (SIDEKIT_SHELF_DIR) + замеры (SIDEKIT_TIMINGS).
-    "ipatool-281k-mac-arm64": "474cb68549468e9d1ab9a74994984d9c13e11a87f2e13d17cd8669f8c067b8c3",
-    "ipatool-281k-mac-amd64": "153f6cf92b3e877dc17e1ed7c47e36ba71d6f77ed5234c65ec4a2968a5d6c590",
-    "ipatool-281k.exe":       "7eeee5a3e381e61dd1002e706b7d1edd74ae077f52c9eeedfdaa37833139f0cd",
+    # 281m = + файловая связка + встроенный список стран (Apple 404 с РФ-адресов).
+    # Каждая пересборка — НОВОЕ имя: старые версии ждут свой отпечаток.
+    "ipatool-281m-mac-arm64": "e8852d199532040d1636ae9ddb310b7ef1478cba493659426a3449fd465c2045",
+    "ipatool-281m-mac-amd64": "66bd7a6bc8d50c11cca82332bfc8b4eeab5885ddc26c7f1611ca09490aa923d6",
+    "ipatool-281m.exe":       "2fc34865ecff2f570c29d82ec0056bc8d3b1120b41d5dc00b23b7d3004833239",
 }
 
 # Заведомо рабочие отпечатки. Движок доверяет вшитому файлу ТОЛЬКО если его
@@ -6990,9 +6992,9 @@ def _good_fixed(path: Path) -> bool:
 def _fixed_ipatool_asset() -> str:
     """Имя файла рабочего ipatool под эту машину (архитектура важна)."""
     if IS_WINDOWS:
-        return "ipatool-281k.exe"
+        return "ipatool-281m.exe"
     arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
-    return "ipatool-281k-mac-" + arch
+    return "ipatool-281m-mac-" + arch
 
 
 def ensure_fixed_ipatool() -> Path | None:
